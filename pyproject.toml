@@ -1,0 +1,14 @@
+[project]
+name = "mlops-opensource"
+version = "0.1.0"
+description = "Plataforma MLOps 100% open source sobre Docker (modular, reproducible e incremental)."
+readme = "README.md"
+authors = [
+    { name = "Cristian Bastias", email = "cristian.bastias@simpro.cl" }
+]
+requires-python = ">=3.11"
+# Container runtime dependencies are pinned in docker/requirements-*.txt.
+dependencies = []
+
+[tool.uv]
+package = false

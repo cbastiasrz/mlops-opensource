@@ -151,13 +151,44 @@ PY
 
 resolve_mc_image() {
     local mc_image
-    mc_image="$(grep -Eo 'minio/mc:[^[:space:]"'\'']+' "${COMPOSE_FILE}" | head -n 1 || true)"
+    mc_image="$(COMPOSE_FILE="${COMPOSE_FILE}" python3 - <<'PY'
+import os
+import re
+from pathlib import Path
+
+text = Path(os.environ["COMPOSE_FILE"]).read_text(encoding="utf-8")
+in_services = False
+in_minio_init = False
+svc_indent = None
+
+for raw_line in text.splitlines():
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    indent = len(raw_line) - len(raw_line.lstrip())
+    if indent == 0:
+        in_services = stripped.startswith("services:")
+        in_minio_init = False
+        continue
+    if not in_services:
+        continue
+    if svc_indent is None:
+        svc_indent = indent
+    if indent == svc_indent:
+        in_minio_init = bool(re.match(r"^minio-init:\s*(?:#.*)?$", stripped))
+        continue
+    if in_minio_init and stripped.startswith("image:"):
+        val = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'")
+        print(val)
+        break
+PY
+)"
     if [[ -z "${mc_image}" ]]; then
-        echo "[verify-phase1] ERROR: Could not extract pinned minio/mc image from ${COMPOSE_FILE}." >&2
+        echo "[verify-phase1] ERROR: Could not extract pinned image for service 'minio-init' from ${COMPOSE_FILE}." >&2
         return 1
     fi
     if [[ "${mc_image}" == *":latest" ]]; then
-        echo "[verify-phase1] ERROR: minio/mc image must be pinned, found ${mc_image}." >&2
+        echo "[verify-phase1] ERROR: minio-init image must be pinned, found ${mc_image}." >&2
         return 1
     fi
     printf '%s\n' "${mc_image}"
@@ -181,12 +212,13 @@ verify_minio_artifacts() {
 
     echo "[verify-phase1] Checking physical model artifacts in MinIO bucket '${MINIO_MLFLOW_BUCKET}' using ${mc_image} on network '${network_name}'..."
     local listing
-    listing="$(docker run --rm --network "${network_name}" \
+    listing="$(docker run --rm --entrypoint /bin/sh --network "${network_name}" \
+        -e HOME=/tmp \
         -e MINIO_ROOT_USER="${MINIO_ROOT_USER}" \
         -e MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD}" \
         -e MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET}" \
         "${mc_image}" \
-        sh -ec 'mc alias set verify http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive "verify/${MINIO_MLFLOW_BUCKET}"')"
+        -ec 'mc alias set verify http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive "verify/${MINIO_MLFLOW_BUCKET}"')"
 
     if [[ -z "${listing}" ]]; then
         echo "[verify-phase1] ERROR: Bucket '${MINIO_MLFLOW_BUCKET}' is empty." >&2

@@ -50,5 +50,5 @@ El script `infra/scripts/verify-phase1.sh` (ejecutado vía `make verify-phase1`)
 4. Aislamiento de `jupyter`: presencia de `MLFLOW_TRACKING_URI=http://mlflow:5000` y ausencia total de variables `AWS_*` o `MINIO_*`.
 5. Ejecución de `/workspace/src/models/train_baseline.py` dentro de `jupyter` y captura de `RUN_ID`.
 6. Verificación vía HTTP (`http://127.0.0.1:${MLFLOW_PORT}`) de la UI (`200`), parámetros, métricas y `run_id`.
-7. Verificación de los artefactos físicos del modelo en el bucket `mlflow-artifacts` de MinIO mediante un contenedor efímero `minio/mc` en `mlops-net`.
+7. Verificación de los artefactos físicos del modelo en el bucket `mlflow-artifacts` de MinIO mediante un contenedor efímero con la imagen fijada del cliente `mc` (`minio-init`) en `mlops-net`.
 8. Persistencia tras reinicio (`docker compose down` sin `-v` y `docker compose up -d`), revalidando la existencia de la corrida en MLflow y de los artefactos físicos en MinIO.

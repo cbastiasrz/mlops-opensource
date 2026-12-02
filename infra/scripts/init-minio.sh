@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ "${HOME:-/}" = "/" ] || [ ! -w "${HOME:-/}" ]; then
+    export HOME=/tmp
+fi
+
 MINIO_ENDPOINT="${MINIO_ENDPOINT:-http://minio:9000}"
 MINIO_ALIAS="${MINIO_ALIAS:-local}"
 MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET:-mlflow-artifacts}"
@@ -32,6 +36,16 @@ echo "[init-minio] Creating/updating least-privilege policy '${MINIO_POLICY_NAME
 mc admin policy create "${MINIO_ALIAS}" "${MINIO_POLICY_NAME}" "${POLICY_FILE}"
 
 echo "[init-minio] Attaching policy '${MINIO_POLICY_NAME}' to '${MLFLOW_S3_ACCESS_KEY}'..."
-mc admin policy attach "${MINIO_ALIAS}" "${MINIO_POLICY_NAME}" --user "${MLFLOW_S3_ACCESS_KEY}"
+if ! attach_output="$(mc admin policy attach "${MINIO_ALIAS}" "${MINIO_POLICY_NAME}" --user "${MLFLOW_S3_ACCESS_KEY}" 2>&1)"; then
+    case "${attach_output}" in
+        *"already"*|*"Already"*)
+            echo "[init-minio] Policy '${MINIO_POLICY_NAME}' already attached to '${MLFLOW_S3_ACCESS_KEY}'."
+            ;;
+        *)
+            echo "${attach_output}" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 echo "[init-minio] MinIO initialization completed."
