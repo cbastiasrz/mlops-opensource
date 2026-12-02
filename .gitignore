@@ -1,0 +1,33 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+.venv
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+infra/.env
+infra/.env.*
+!infra/.env.example
+
+# Jupyter & MLflow local artifacts
+.ipynb_checkpoints/
+mlruns/
+mlartifacts/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local data and OS files
+data/raw/*
+data/processed/*
+!data/**/.gitkeep
+.DS_Store
