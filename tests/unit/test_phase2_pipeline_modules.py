@@ -211,7 +211,7 @@ class _FakeDataFrame:
     def __len__(self) -> int:
         return self._rows
 
-    def drop(self, columns: list[str]) -> "_FakeDataFrame":
+    def drop(self, columns: list[str]) -> _FakeDataFrame:
         return _FakeDataFrame(self._rows)
 
     def __getitem__(self, key):
