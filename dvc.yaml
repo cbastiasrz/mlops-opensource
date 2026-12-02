@@ -1,0 +1,9 @@
+stages:
+  prepare:
+    cmd: python -m src.data.prepare --raw-path data/raw/breast_cancer.csv --processed-dir data/processed
+    deps:
+      - src/data/prepare.py
+      - data/raw/breast_cancer.csv
+    outs:
+      - data/processed/train.csv
+      - data/processed/test.csv

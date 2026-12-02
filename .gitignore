@@ -26,8 +26,15 @@ mlartifacts/
 *.sqlite
 *.sqlite3
 
-# Local data and OS files
-data/raw/*
-data/processed/*
+# DVC local cache, temp files, and local credentials
+.dvc/config.local
+.dvc/tmp/
+.dvc/cache/
+
+# Local data and OS files (use ?* so dulwich/DVC does not treat the folder itself as ignored)
+data/raw/?*
+!data/raw/*.dvc
+data/processed/?*
+!data/processed/*.dvc
 !data/**/.gitkeep
 .DS_Store

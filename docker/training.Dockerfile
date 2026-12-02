@@ -12,8 +12,11 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends curl git && \
     rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --gid 10001 trainer && \
-    useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash trainer
+ARG TRAINER_UID=1000
+ARG TRAINER_GID=1000
+
+RUN groupadd --gid "${TRAINER_GID}" trainer && \
+    useradd --uid "${TRAINER_UID}" --gid "${TRAINER_GID}" --create-home --shell /bin/bash trainer
 
 COPY docker/requirements-training.txt /tmp/requirements-training.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-training.txt && \

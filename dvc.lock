@@ -1,0 +1,23 @@
+schema: '2.0'
+stages:
+  prepare:
+    cmd: python -m src.data.prepare --raw-path data/raw/breast_cancer.csv 
+      --processed-dir data/processed
+    deps:
+    - path: data/raw/breast_cancer.csv
+      hash: md5
+      md5: 5afc23b9622f8f9ffa60824f4e97d0d5
+      size: 121385
+    - path: src/data/prepare.py
+      hash: md5
+      md5: dd01e8036c078db3b32ac5b14a9f8e4d
+      size: 12077
+    outs:
+    - path: data/processed/test.csv
+      hash: md5
+      md5: 12c2edb17a93920457e09d5eded86700
+      size: 24485
+    - path: data/processed/train.csv
+      hash: md5
+      md5: ac8185779034d94c60bc2f503d9ae93b
+      size: 97392
