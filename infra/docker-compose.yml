@@ -247,6 +247,44 @@ services:
     networks:
       - mlops-net
 
+  serving:
+    build:
+      context: ..
+      dockerfile: docker/serving.Dockerfile
+      # Build-time only (host DNS resolution); runtime stays isolated on mlops-net.
+      network: host
+    restart: unless-stopped
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "1"
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "10"
+      SERVING_MODEL_NAME: ${SERVING_MODEL_NAME:-breast-cancer-classifier}
+      SERVING_MODEL_ALIAS: ${SERVING_MODEL_ALIAS:-champion}
+      SERVING_HOST: "0.0.0.0"
+      SERVING_PORT: "8000"
+      MODEL_LOAD_MAX_RETRIES: ${MODEL_LOAD_MAX_RETRIES:-3}
+      MODEL_LOAD_RETRY_DELAY_SECONDS: ${MODEL_LOAD_RETRY_DELAY_SECONDS:-1}
+      MODEL_RELOAD_INTERVAL_SECONDS: ${MODEL_RELOAD_INTERVAL_SECONDS:-5}
+      LOG_LEVEL: ${SERVING_LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${SERVING_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    networks:
+      - mlops-net
+
 networks:
   mlops-net:
     driver: bridge

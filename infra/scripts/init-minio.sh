@@ -59,7 +59,17 @@ setup_bucket_and_user() {
 }
 
 echo "[init-minio] Configuring MinIO alias '${MINIO_ALIAS}' at ${MINIO_ENDPOINT}..."
-mc alias set "${MINIO_ALIAS}" "${MINIO_ENDPOINT}" "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}"
+attempt=1
+max_attempts=15
+until mc alias set "${MINIO_ALIAS}" "${MINIO_ENDPOINT}" "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}"; do
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+        echo "[init-minio] ERROR: Failed to connect to MinIO at ${MINIO_ENDPOINT} after ${max_attempts} attempts." >&2
+        exit 1
+    fi
+    echo "[init-minio] MinIO not ready yet (attempt ${attempt}/${max_attempts}); retrying in 1s..." >&2
+    attempt=$((attempt + 1))
+    sleep 1
+done
 
 setup_bucket_and_user \
     "${MINIO_MLFLOW_BUCKET}" \

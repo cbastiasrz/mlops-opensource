@@ -1,6 +1,6 @@
 COMPOSE := docker compose --env-file infra/.env -f infra/docker-compose.yml
 
-.PHONY: env-init build up down restart ps logs smoke-test test-unit verify-phase1 dvc-push dvc-pull prefect-run verify-phase2
+.PHONY: env-init build up down restart ps logs smoke-test lint test-unit test-integration verify-phase1 dvc-push dvc-pull prefect-run verify-phase2 serving-health verify-phase3
 
 env-init:
 	@if [ ! -f infra/.env ]; then \
@@ -32,8 +32,14 @@ logs:
 smoke-test:
 	$(COMPOSE) exec -T jupyter python /workspace/src/models/train_baseline.py
 
+lint:
+	ruff check src pipelines tests
+
 test-unit:
 	python3 -m unittest discover -s tests/unit -v
+
+test-integration:
+	python3 -m pytest tests/integration -v
 
 verify-phase1:
 	bash infra/scripts/verify-phase1.sh
@@ -49,3 +55,9 @@ prefect-run:
 
 verify-phase2:
 	bash infra/scripts/verify-phase2.sh
+
+serving-health:
+	curl -fsS "http://127.0.0.1:$${SERVING_PORT:-8000}/health"
+
+verify-phase3:
+	bash infra/scripts/verify-phase3.sh
