@@ -1,6 +1,6 @@
 COMPOSE := docker compose --env-file infra/.env -f infra/docker-compose.yml
 
-.PHONY: env-init build up down restart ps logs smoke-test lint test-unit test-integration verify-phase1 dvc-push dvc-pull prefect-run verify-phase2 serving-health verify-phase3
+.PHONY: env-init build up down restart ps logs smoke-test lint test-unit test-integration verify-phase1 dvc-push dvc-pull prefect-run verify-phase2 serving-health verify-phase3 drift-run backup restore-drill verify-phase4
 
 env-init:
 	@if [ ! -f infra/.env ]; then \
@@ -33,7 +33,7 @@ smoke-test:
 	$(COMPOSE) exec -T jupyter python /workspace/src/models/train_baseline.py
 
 lint:
-	ruff check src pipelines tests
+	ruff check src pipelines monitoring tests
 
 test-unit:
 	python3 -m unittest discover -s tests/unit -v
@@ -61,3 +61,20 @@ serving-health:
 
 verify-phase3:
 	bash infra/scripts/verify-phase3.sh
+
+drift-run:
+	$(COMPOSE) exec -T prefect-worker prefect deployment run "drift-monitoring-pipeline/breast-cancer-drift-monitoring"
+
+backup:
+	bash infra/scripts/backup.sh
+
+restore-drill:
+	@latest=$$(ls -1dt backups/*/ 2>/dev/null | head -n 1); \
+	if [ -z "$$latest" ]; then \
+		echo "No backup found in backups/. Run 'make backup' first." >&2; \
+		exit 1; \
+	fi; \
+	bash infra/scripts/restore.sh --backup-dir "$$latest" --verify-drill
+
+verify-phase4:
+	bash infra/scripts/verify-phase4.sh

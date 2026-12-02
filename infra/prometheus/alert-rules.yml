@@ -1,0 +1,43 @@
+groups:
+  - name: mlops_serving_and_drift_alerts
+    interval: 10s
+    rules:
+      - alert: HighInferenceLatencyP95
+        expr: histogram_quantile(0.95, sum(rate(inference_prediction_duration_seconds_bucket[5m])) by (le)) > 0.5
+        for: 1m
+        labels:
+          severity: warning
+          service: serving
+        annotations:
+          summary: "High P95 model inference latency (> 0.5s)"
+          description: "The 95th percentile inference duration has exceeded 0.5 seconds over the last 5 minutes (current value: {{ $value | printf \"%.3f\" }}s). Inspect model complexity, container CPU throttling, and serving load."
+
+      - alert: HighInferenceErrorRate
+        expr: (sum(rate(http_requests_total{endpoint=~"/predict.*",status_code=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total{endpoint=~"/predict.*"}[5m])), 1e-9)) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+          service: serving
+        annotations:
+          summary: "High 5xx error rate on prediction endpoints (> 5%)"
+          description: "More than 5% of requests to /predict* endpoints returned HTTP 5xx over the last 5 minutes (current ratio: {{ $value | humanizePercentage }}). Check serving logs, model availability, and MLflow connectivity."
+
+      - alert: ServingModelUnloaded
+        expr: model_loaded == 0
+        for: 30s
+        labels:
+          severity: critical
+          service: serving
+        annotations:
+          summary: "Serving API has no model loaded in memory"
+          description: "The serving service is running in degraded mode (model_loaded == 0) for more than 30 seconds and will return HTTP 503 on prediction endpoints. Verify MLflow Model Registry health and the champion alias."
+
+      - alert: SignificantDataDriftDetected
+        expr: mlops_data_drift_detected == 1
+        for: 0m
+        labels:
+          severity: warning
+          service: monitoring
+        annotations:
+          summary: "Significant data drift detected in production features"
+          description: "The latest Evidently drift monitoring run flagged significant feature distribution drift (mlops_data_drift_detected == 1). Review the drifted feature share (mlops_data_drift_share) and key drifted features (mlops_key_features_drifted_count) in Grafana/MLflow, and evaluate triggering an automated retraining pipeline."

@@ -37,4 +37,8 @@ data/raw/?*
 data/processed/?*
 !data/processed/*.dvc
 !data/**/.gitkeep
+
+# Local backups and generated monitoring reports
+backups/
+monitoring/evidently/reports/
 .DS_Store
