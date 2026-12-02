@@ -1,6 +1,6 @@
 COMPOSE := docker compose --env-file infra/.env -f infra/docker-compose.yml
 
-.PHONY: env-init build up down restart ps logs smoke-test test-unit verify-phase1
+.PHONY: env-init build up down restart ps logs smoke-test test-unit verify-phase1 dvc-push dvc-pull prefect-run verify-phase2
 
 env-init:
 	@if [ ! -f infra/.env ]; then \
@@ -37,3 +37,15 @@ test-unit:
 
 verify-phase1:
 	bash infra/scripts/verify-phase1.sh
+
+dvc-push:
+	$(COMPOSE) exec -T prefect-worker sh -c 'AWS_ACCESS_KEY_ID="$$DVC_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$$DVC_S3_SECRET_KEY" dvc push'
+
+dvc-pull:
+	$(COMPOSE) exec -T prefect-worker sh -c 'AWS_ACCESS_KEY_ID="$$DVC_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$$DVC_S3_SECRET_KEY" dvc pull'
+
+prefect-run:
+	$(COMPOSE) exec -T prefect-worker prefect deployment run "training-pipeline/breast-cancer-training"
+
+verify-phase2:
+	bash infra/scripts/verify-phase2.sh
