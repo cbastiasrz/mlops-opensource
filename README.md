@@ -19,12 +19,14 @@ Todos los servicios publicados al host se enlazan exclusivamente a `127.0.0.1`:
 
 | Servicio | Puerto por defecto | URL Local |
 | --- | --- | --- |
+| Grafana | `3000` | `http://127.0.0.1:3000` |
 | Prefect UI / API | `4200` | `http://127.0.0.1:4200` |
 | MLflow UI / API | `5000` | `http://127.0.0.1:5000` |
 | FastAPI Serving | `8000` | `http://127.0.0.1:8000` |
 | JupyterLab | `8888` | `http://127.0.0.1:8888` |
 | MinIO S3 API | `9000` | `http://127.0.0.1:9000` |
 | MinIO Console | `9001` | `http://127.0.0.1:9001` |
+| Prometheus | `9090` | `http://127.0.0.1:9090` |
 | PostgreSQL | `5432` | `127.0.0.1:5432` |
 
 ### Comandos del `Makefile`
@@ -48,6 +50,10 @@ make prefect-run      # Dispara una ejecución del deployment de entrenamiento e
 make verify-phase2    # Ejecuta la verificación end-to-end de la Fase 2
 make serving-health   # Consulta el estado /health del servicio FastAPI de inferencia
 make verify-phase3    # Ejecuta la verificación end-to-end de la Fase 3
+make drift-run        # Dispara el flujo de monitoreo de drift con Evidently AI en Prefect
+make backup           # Respalda PostgreSQL (pg_dump) y buckets MinIO con manifiesto SHA-256
+make restore-drill    # Ejecuta un simulacro seguro de restauración sobre el último respaldo
+make verify-phase4    # Ejecuta la verificación end-to-end de la Fase 4
 ```
 
 ### Verificación End-to-End de Fase 1
@@ -161,4 +167,45 @@ El script `infra/scripts/verify-phase3.sh` (ejecutado vía `make verify-phase3`)
 5. Rechazo controlado con HTTP `422` (nunca `500`) ante múltiples payloads malformados o con tipos inválidos.
 6. Exposición de métricas Prometheus válidas en `GET /metrics`.
 7. Resiliencia ante caída temporal de MLflow (servicio en memoria, modo degradado `503` tras reinicio en frío sin crash-loop y recuperación automática al volver MLflow).
+8. Persistencia completa tras `docker compose down` (sin `-v`) y `docker compose up -d`.
+
+---
+
+## Fase 4: Observabilidad, Detección de Drift y Escalamiento
+
+La Fase 4 cierra el ciclo MLOps añadiendo monitoreo operativo y de infraestructura (**Prometheus + Grafana + cAdvisor + Node Exporter**), registro asíncrono no bloqueante de predicciones, detección programada de data drift con **Evidently AI** y alertas, respaldos verificables con simulacro real de restauración y manifiestos listos para escalar a **GPU / K3s**.
+
+### Arquitectura de Componentes Añadidos
+
+- **Prometheus (`prometheus`) + cAdvisor (`cadvisor`) + Node Exporter (`node-exporter`)**:
+  - `infra/prometheus/prometheus.yml` recolecta métricas cada 10s desde `serving:8000/metrics`, `cadvisor:8080` y `node-exporter:9100`, persistiendo series temporales en el volumen `prometheus_data`.
+  - `infra/prometheus/alert-rules.yml` evalúa alertas de latencia p95 (`HighInferenceLatencyP95`), tasa de errores 5xx (`HighInferenceErrorRate`), modelo descargado (`ServingModelUnloaded`) y drift significativo (`SignificantDataDriftDetected`).
+- **Grafana (`grafana`)**:
+  - Provisionado automáticamente vía `infra/grafana/provisioning/` (datasource `Prometheus` y dashboard `monitoring/dashboards/mlops-observability.json`) sobre el volumen `grafana_data`, accesible en `http://127.0.0.1:3000` con credenciales desde `infra/.env`.
+  - Visualiza RPS, latencia p50/p95/p99, tasa de errores HTTP, predicciones por clase, estado de drift y consumo de CPU/RAM de contenedores y host.
+- **Logging Asíncrono de Inferencia (`src/api/inference_logger.py`)**:
+  - Cola acotada en memoria (`asyncio.Queue`) con consumidor en segundo plano que escribe registros JSONL al volumen persistente compartido `inference_logs` sin bloquear `/predict` ni requerir credenciales de PostgreSQL/MinIO en `serving`.
+  - Expone contadores `inference_audit_logged_total` / `inference_audit_dropped_total` y métricas de drift (`mlops_data_drift_detected`, `mlops_data_drift_share`, `mlops_key_features_drifted_count`) en `/metrics`.
+- **Detección de Drift y Alertas con Evidently AI (`monitoring/evidently/` + `pipelines/flows/drift_monitoring_flow.py`)**:
+  - Flujo programado en Prefect (`drift-monitoring-pipeline/breast-cancer-drift-monitoring`, cron por defecto `0 */6 * * *`) que compara los datos de referencia (`data/processed/train.csv`) contra el tráfico reciente en `inference_logs` usando `evidently==0.6.7` (`DataDriftPreset` + `DataQualityPreset`).
+  - Monitorea explícitamente las 10 variables clínicas clave (`KEY_DRIFT_FEATURES`) con umbrales configurables y mínimo de muestras (`min_current_rows=20`) para evitar falsas alarmas.
+  - Persiste reportes HTML/JSON y `latest_drift_status.json` en `monitoring_reports`, registra métricas/artefactos en MLflow (`phase4-drift-monitoring`), emite alertas en `alerts.jsonl` (y opcionalmente a `ALERT_WEBHOOK_URL`) y permite disparar reentrenamiento controlado (`auto_trigger_retraining`).
+- **Respaldo y Restauración Verificable**:
+  - `infra/scripts/backup.sh`: realiza volcados `pg_dump` comprimidos (`mlflow_db`, `prefect_db`) y espejo de buckets MinIO (`mlflow-artifacts`, `dvc-storage`) con `manifest.sha256`.
+  - `infra/scripts/restore.sh --verify-drill`: verifica checksums, restaura `mlflow_db` en una base de prueba temporal sin afectar producción, compara conteos de tablas y objetos MinIO, y limpia la base temporal. Documentación en `docs/backup-restore.md`.
+- **Preparación para Escalamiento (GPU / K3s)**:
+  - `infra/docker-compose.gpu.yml`: override para habilitar GPUs NVIDIA vía NVIDIA Container Toolkit.
+  - `infra/k8s/`: manifiestos Kubernetes/K3s (`Deployment` non-root con probes y límites, `Service` y `HorizontalPodAutoscaler`) documentados en `docs/scaling-guide.md`.
+
+### Verificación End-to-End de Fase 4
+
+El script `infra/scripts/verify-phase4.sh` (ejecutado vía `make verify-phase4`) valida automáticamente:
+
+1. Despliegue y estado `healthy` de todo el stack (incluyendo `prometheus`, `grafana`, `cadvisor`, `node-exporter` y `serving`).
+2. Targets `up` en Prometheus (`serving`, `cadvisor`, `node-exporter`, `prometheus`) y carga de las 4 reglas de alerta.
+3. Disponibilidad de Grafana (`200`), datasource `Prometheus` y dashboard `mlops-observability` provisionados.
+4. Simulación de tráfico alterado (con drift) y errores `422` deliberados hacia `POST /predict`, validando baja latencia y persistencia asíncrona en `predictions.jsonl`.
+5. Visibilidad real de métricas HTTP, de auditoría, de cAdvisor y de Node Exporter en Prometheus.
+6. Verificación de la programación y ejecución del flujo Prefect de Evidently AI, confirmando detección de drift, generación de reportes HTML/JSON + alerta, `mlops_data_drift_detected == 1` y activación de la regla `SignificantDataDriftDetected` en Prometheus.
+7. Ejecución real de `backup.sh` y simulacro de restauración `restore.sh --verify-drill` contra PostgreSQL y MinIO.
 8. Persistencia completa tras `docker compose down` (sin `-v`) y `docker compose up -d`.

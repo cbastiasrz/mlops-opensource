@@ -9,7 +9,7 @@ Este repositorio implementa una plataforma MLOps 100% open source sobre Docker s
    - Versiones exactas fijadas en todas las imágenes base de Docker (prohibido usar `:latest`).
    - Dependencias de Python fijadas con versiones exactas en `docker/requirements-*.txt` y `pyproject.toml` / `uv.lock`.
 3. **Separación de entornos**:
-   - Experimentación (`jupyter`) separada de tracking (`mlflow`), almacenamiento (`minio`, `postgres`), entrenamiento/orquestación (`prefect-server`, `prefect-worker`) e inferencia (`serving`).
+   - Experimentación (`jupyter`) separada de tracking (`mlflow`), almacenamiento (`minio`, `postgres`), entrenamiento/orquestación (`prefect-server`, `prefect-worker`), inferencia (`serving`) y observabilidad (`prometheus`, `grafana`, `cadvisor`, `node-exporter`).
 4. **Seguridad y manejo de secretos**:
    - Prohibido commitear archivos `.env`, `infra/.env`, `.dvc/config.local` o credenciales reales en Git.
    - Documentar todas las variables requeridas en `infra/.env.example`.
@@ -29,11 +29,16 @@ Este repositorio implementa una plataforma MLOps 100% open source sobre Docker s
    - El servicio `serving` se construye mediante multi-stage build (`docker/serving.Dockerfile`) usando dependencias ligeras fijadas en `docker/requirements-serving.txt` (`mlflow-skinny`, `fastapi`, `pydantic` v2, `prometheus-client`) y usuario non-root (`appuser`).
    - Carga el modelo por alias desde MLflow Model Registry (`models:/<model>@champion`), valida payloads estrictamente con Pydantic v2 (HTTP `422` ante entradas inválidas), expone `/health`, `/health/live`, `/predict`, `/predict/batch`, `/model/reload` y `/metrics`, y responde `503` en modo degradado ante indisponibilidad temporal de MLflow sin caer en crash-loop.
    - El pipeline `.github/workflows/ci-cd.yml` ejecuta linters (`ruff`) y pruebas unitarias/integración antes de construir y publicar la imagen en GHCR con etiquetas inmutables (SHA y semver, sin `:latest`).
-9. **Gestión de recursos y persistencia**:
+9. **Observabilidad, Detección de Drift, Respaldos y Escalamiento**:
+   - Prometheus (`prom/prometheus`) recolecta métricas de `serving`, `cadvisor` y `node-exporter` y evalúa reglas de alerta (`infra/prometheus/alert-rules.yml`); Grafana (`grafana/grafana`) provisiona automáticamente el datasource Prometheus y el dashboard `monitoring/dashboards/mlops-observability.json`, ambos expuestos únicamente en `127.0.0.1`.
+   - El servicio `serving` registra entradas y predicciones de forma estrictamente asíncrona y no bloqueante (`src/api/inference_logger.py`, cola acotada en memoria + volumen compartido `inference_logs`) sin recibir credenciales de PostgreSQL ni MinIO/AWS.
+   - Un flujo programado en Prefect (`pipelines/flows/drift_monitoring_flow.py`) ejecuta Evidently AI (`evidently==0.6.7`) sobre `KEY_DRIFT_FEATURES` con umbrales explícitos, genera reportes HTML/JSON, emite alertas estructuradas/webhook y expone las métricas de drift a Prometheus (`mlops_data_drift_detected`, `mlops_data_drift_share`).
+   - Los respaldos y simulacros de restauración (`infra/scripts/backup.sh` y `infra/scripts/restore.sh --verify-drill`) validan volcados reales `pg_dump` y objetos MinIO con manifiesto SHA-256; el escalamiento GPU/K3s se prepara en `infra/docker-compose.gpu.yml` e `infra/k8s/`.
+10. **Gestión de recursos y persistencia**:
    - Definir `deploy.resources.limits` en `infra/docker-compose.yml` para cada servicio.
-   - Usar volúmenes persistentes nombrados (`pg_data`, `minio_data`) y healthchecks reales en todos los servicios.
+   - Usar volúmenes persistentes nombrados (`pg_data`, `minio_data`, `prometheus_data`, `grafana_data`, `inference_logs`, `monitoring_reports`) y healthchecks reales en todos los servicios.
 
 ## Flujo de Trabajo
 
-- Usar el `Makefile` en la raíz para operar el stack (`make env-init`, `make build`, `make up`, `make down`, `make ps`, `make logs`, `make smoke-test`, `make lint`, `make test-unit`, `make test-integration`, `make verify-phase1`, `make dvc-push`, `make dvc-pull`, `make prefect-run`, `make verify-phase2`, `make serving-health`, `make verify-phase3`).
+- Usar el `Makefile` en la raíz para operar el stack (`make env-init`, `make build`, `make up`, `make down`, `make ps`, `make logs`, `make smoke-test`, `make lint`, `make test-unit`, `make test-integration`, `make verify-phase1`, `make dvc-push`, `make dvc-pull`, `make prefect-run`, `make verify-phase2`, `make serving-health`, `make verify-phase3`, `make drift-run`, `make backup`, `make restore-drill`, `make verify-phase4`).
 - Realizar commits pequeños, atómicos y verificables por cada punto completado.
