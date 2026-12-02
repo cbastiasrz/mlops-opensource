@@ -7,8 +7,12 @@ fi
 
 MINIO_ENDPOINT="${MINIO_ENDPOINT:-http://minio:9000}"
 MINIO_ALIAS="${MINIO_ALIAS:-local}"
+
 MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET:-mlflow-artifacts}"
 MINIO_POLICY_NAME="${MINIO_POLICY_NAME:-mlflow-artifacts-rw}"
+
+MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET:-dvc-storage}"
+MINIO_DVC_POLICY_NAME="${MINIO_DVC_POLICY_NAME:-dvc-storage-rw}"
 
 : "${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}"
 : "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}"
@@ -16,36 +20,68 @@ MINIO_POLICY_NAME="${MINIO_POLICY_NAME:-mlflow-artifacts-rw}"
 : "${MLFLOW_S3_SECRET_KEY:?MLFLOW_S3_SECRET_KEY must be set}"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-POLICY_FILE="${MLFLOW_S3_POLICY_FILE:-${SCRIPT_DIR}/mlflow-s3-policy.json}"
+MLFLOW_POLICY_FILE="${MLFLOW_S3_POLICY_FILE:-${SCRIPT_DIR}/mlflow-s3-policy.json}"
+DVC_POLICY_FILE="${DVC_S3_POLICY_FILE:-${SCRIPT_DIR}/dvc-s3-policy.json}"
 
-if [ ! -f "${POLICY_FILE}" ]; then
-    echo "[init-minio] Policy file not found: ${POLICY_FILE}" >&2
+if [ ! -f "${MLFLOW_POLICY_FILE}" ]; then
+    echo "[init-minio] Policy file not found: ${MLFLOW_POLICY_FILE}" >&2
     exit 1
 fi
+
+setup_bucket_and_user() {
+    bucket="$1"
+    access_key="$2"
+    secret_key="$3"
+    policy_name="$4"
+    policy_file="$5"
+
+    echo "[init-minio] Ensuring bucket '${bucket}' exists..."
+    mc mb --ignore-existing "${MINIO_ALIAS}/${bucket}"
+
+    echo "[init-minio] Creating/updating dedicated service user '${access_key}'..."
+    mc admin user add "${MINIO_ALIAS}" "${access_key}" "${secret_key}"
+
+    echo "[init-minio] Creating/updating least-privilege policy '${policy_name}'..."
+    mc admin policy create "${MINIO_ALIAS}" "${policy_name}" "${policy_file}"
+
+    echo "[init-minio] Attaching policy '${policy_name}' to '${access_key}'..."
+    if ! attach_output="$(mc admin policy attach "${MINIO_ALIAS}" "${policy_name}" --user "${access_key}" 2>&1)"; then
+        case "${attach_output}" in
+            *"already"*|*"Already"*)
+                echo "[init-minio] Policy '${policy_name}' already attached to '${access_key}'."
+                ;;
+            *)
+                echo "${attach_output}" >&2
+                exit 1
+                ;;
+        esac
+    fi
+}
 
 echo "[init-minio] Configuring MinIO alias '${MINIO_ALIAS}' at ${MINIO_ENDPOINT}..."
 mc alias set "${MINIO_ALIAS}" "${MINIO_ENDPOINT}" "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}"
 
-echo "[init-minio] Ensuring bucket '${MINIO_MLFLOW_BUCKET}' exists..."
-mc mb --ignore-existing "${MINIO_ALIAS}/${MINIO_MLFLOW_BUCKET}"
+setup_bucket_and_user \
+    "${MINIO_MLFLOW_BUCKET}" \
+    "${MLFLOW_S3_ACCESS_KEY}" \
+    "${MLFLOW_S3_SECRET_KEY}" \
+    "${MINIO_POLICY_NAME}" \
+    "${MLFLOW_POLICY_FILE}"
 
-echo "[init-minio] Creating/updating dedicated service user '${MLFLOW_S3_ACCESS_KEY}'..."
-mc admin user add "${MINIO_ALIAS}" "${MLFLOW_S3_ACCESS_KEY}" "${MLFLOW_S3_SECRET_KEY}"
+echo "[init-minio] Ensuring DVC bucket '${MINIO_DVC_BUCKET}' exists..."
+mc mb --ignore-existing "${MINIO_ALIAS}/${MINIO_DVC_BUCKET}"
 
-echo "[init-minio] Creating/updating least-privilege policy '${MINIO_POLICY_NAME}'..."
-mc admin policy create "${MINIO_ALIAS}" "${MINIO_POLICY_NAME}" "${POLICY_FILE}"
-
-echo "[init-minio] Attaching policy '${MINIO_POLICY_NAME}' to '${MLFLOW_S3_ACCESS_KEY}'..."
-if ! attach_output="$(mc admin policy attach "${MINIO_ALIAS}" "${MINIO_POLICY_NAME}" --user "${MLFLOW_S3_ACCESS_KEY}" 2>&1)"; then
-    case "${attach_output}" in
-        *"already"*|*"Already"*)
-            echo "[init-minio] Policy '${MINIO_POLICY_NAME}' already attached to '${MLFLOW_S3_ACCESS_KEY}'."
-            ;;
-        *)
-            echo "${attach_output}" >&2
-            exit 1
-            ;;
-    esac
+if [ -n "${DVC_S3_ACCESS_KEY:-}" ] && [ -n "${DVC_S3_SECRET_KEY:-}" ]; then
+    if [ ! -f "${DVC_POLICY_FILE}" ]; then
+        echo "[init-minio] Policy file not found: ${DVC_POLICY_FILE}" >&2
+        exit 1
+    fi
+    setup_bucket_and_user \
+        "${MINIO_DVC_BUCKET}" \
+        "${DVC_S3_ACCESS_KEY}" \
+        "${DVC_S3_SECRET_KEY}" \
+        "${MINIO_DVC_POLICY_NAME}" \
+        "${DVC_POLICY_FILE}"
 fi
 
 echo "[init-minio] MinIO initialization completed."
