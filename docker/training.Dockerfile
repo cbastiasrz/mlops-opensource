@@ -1,0 +1,30 @@
+FROM python:3.11.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    GIT_PYTHON_REFRESH=quiet \
+    DVC_CACHE_DIR=/tmp/dvc-cache \
+    HOME=/home/trainer
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl git && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 10001 trainer && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash trainer
+
+COPY docker/requirements-training.txt /tmp/requirements-training.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-training.txt && \
+    rm -f /tmp/requirements-training.txt
+
+RUN git config --system --add safe.directory /workspace && \
+    mkdir -p /workspace /tmp/dvc-cache /home/trainer/.cache /home/trainer/.prefect && \
+    chown -R trainer:trainer /workspace /tmp/dvc-cache /home/trainer
+
+WORKDIR /workspace
+
+USER trainer
+
+CMD ["bash", "/workspace/infra/scripts/start-prefect-worker.sh"]

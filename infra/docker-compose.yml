@@ -69,9 +69,14 @@ services:
       MLFLOW_S3_ACCESS_KEY: ${MLFLOW_S3_ACCESS_KEY}
       MLFLOW_S3_SECRET_KEY: ${MLFLOW_S3_SECRET_KEY}
       MLFLOW_S3_POLICY_FILE: /scripts/mlflow-s3-policy.json
+      MINIO_DVC_BUCKET: ${MINIO_DVC_BUCKET}
+      DVC_S3_ACCESS_KEY: ${DVC_S3_ACCESS_KEY}
+      DVC_S3_SECRET_KEY: ${DVC_S3_SECRET_KEY}
+      DVC_S3_POLICY_FILE: /scripts/dvc-s3-policy.json
     volumes:
       - ./scripts/init-minio.sh:/scripts/init-minio.sh:ro
       - ./scripts/mlflow-s3-policy.json:/scripts/mlflow-s3-policy.json:ro
+      - ./scripts/dvc-s3-policy.json:/scripts/dvc-s3-policy.json:ro
     deploy:
       resources:
         limits:
@@ -157,6 +162,83 @@ services:
       timeout: 5s
       retries: 10
       start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    networks:
+      - mlops-net
+
+  prefect-server:
+    image: prefecthq/prefect:3.2.8-python3.11
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PREFECT_SERVER_API_HOST: "0.0.0.0"
+      PREFECT_SERVER_API_PORT: "4200"
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${PREFECT_DB}
+      PREFECT_UI_API_URL: http://127.0.0.1:${PREFECT_PORT:-4200}/api
+    command:
+      - prefect
+      - server
+      - start
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "4200"
+    ports:
+      - "127.0.0.1:${PREFECT_PORT:-4200}:4200"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4200/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 25s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    networks:
+      - mlops-net
+
+  prefect-worker:
+    build:
+      context: ..
+      dockerfile: docker/training.Dockerfile
+      # Build-time only (host DNS resolution); runtime stays isolated on mlops-net.
+      network: host
+    restart: unless-stopped
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PREFECT_API_URL: ${PREFECT_API_URL:-http://prefect-server:4200/api}
+      PREFECT_WORK_POOL: ${PREFECT_WORK_POOL:-mlops-process-pool}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      DVC_S3_ACCESS_KEY: ${DVC_S3_ACCESS_KEY}
+      DVC_S3_SECRET_KEY: ${DVC_S3_SECRET_KEY}
+      DVC_S3_ENDPOINT_URL: ${DVC_S3_ENDPOINT_URL:-http://minio:9000}
+      MINIO_DVC_BUCKET: ${MINIO_DVC_BUCKET:-dvc-storage}
+      PYTHONPATH: /workspace
+    volumes:
+      - ..:/workspace
+    command:
+      - bash
+      - /workspace/infra/scripts/start-prefect-worker.sh
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob, os, urllib.request; assert any('prefect' in open(p, 'rb').read().decode('utf-8', 'ignore') and 'worker' in open(p, 'rb').read().decode('utf-8', 'ignore') for p in glob.glob('/proc/[0-9]*/cmdline')); urllib.request.urlopen(os.environ['PREFECT_API_URL'].rstrip('/') + '/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     deploy:
       resources:
         limits:
