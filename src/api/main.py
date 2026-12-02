@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from src.api.config import ServingSettings, load_settings
+from src.api.inference_logger import AsyncInferenceLogger, build_inference_log_record
 from src.api.metrics import ServingMetrics
 from src.api.model_loader import ModelManager, ModelNotLoadedError
 from src.api.preprocessing import FeatureValidationError
@@ -81,6 +82,7 @@ def create_app(
     settings: ServingSettings | None = None,
     model_manager: ModelManager | None = None,
     metrics: ServingMetrics | None = None,
+    inference_logger: AsyncInferenceLogger | None = None,
 ) -> FastAPI:
     """Create and wire the FastAPI inference application."""
     active_settings = settings or load_settings()
@@ -88,6 +90,13 @@ def create_app(
 
     manager = model_manager or ModelManager(active_settings)
     serving_metrics = metrics or ServingMetrics()
+    audit_logger = inference_logger or AsyncInferenceLogger(
+        log_path=active_settings.inference_log_path,
+        enabled=active_settings.inference_log_enabled,
+        max_queue_size=active_settings.inference_log_queue_size,
+        on_logged=serving_metrics.record_audit_logged,
+        on_dropped=serving_metrics.record_audit_dropped,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -135,6 +144,7 @@ def create_app(
                         name="model-background-reload",
                     )
 
+        await audit_logger.start()
         try:
             yield
         finally:
@@ -142,6 +152,7 @@ def create_app(
                 reload_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reload_task
+            await audit_logger.stop()
 
     app = FastAPI(
         title="MLOps Model Serving API",
@@ -151,6 +162,7 @@ def create_app(
     app.state.settings = active_settings
     app.state.model_manager = manager
     app.state.metrics = serving_metrics
+    app.state.inference_logger = audit_logger
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -202,10 +214,11 @@ def create_app(
     @app.post("/predict", response_model=PredictResponse)
     async def predict(request_body: PredictRequest) -> PredictResponse:
         start = time.perf_counter()
+        canonical_features = request_body.features.to_canonical_dict()
         try:
             results, loaded = await asyncio.to_thread(
                 manager.predict_records,
-                [request_body.features.to_canonical_dict()],
+                [canonical_features],
             )
         except ModelNotLoadedError as exc:
             serving_metrics.record_error("model_not_loaded")
@@ -230,12 +243,28 @@ def create_app(
             ) from exc
 
         duration_seconds = time.perf_counter() - start
+        latency_ms = round(duration_seconds * 1000.0, 3)
         item = results[0]
         serving_metrics.record_prediction(
             model_name=loaded.model_name,
             model_version=loaded.model_version,
             predicted_class=item["predicted_label"],
             duration_seconds=duration_seconds,
+        )
+        audit_logger.enqueue(
+            build_inference_log_record(
+                endpoint="/predict",
+                model_name=loaded.model_name,
+                model_alias=loaded.model_alias,
+                model_version=loaded.model_version,
+                run_id=loaded.run_id,
+                features=canonical_features,
+                prediction=item["prediction"],
+                predicted_label=item["predicted_label"],
+                probability=item["probability"],
+                probabilities=item["probabilities"],
+                latency_ms=latency_ms,
+            )
         )
 
         return PredictResponse(
@@ -247,7 +276,7 @@ def create_app(
             model_alias=loaded.model_alias,
             model_version=loaded.model_version,
             run_id=loaded.run_id,
-            latency_ms=round(duration_seconds * 1000.0, 3),
+            latency_ms=latency_ms,
         )
 
     @app.post("/predict/batch", response_model=BatchPredictResponse)
@@ -284,13 +313,14 @@ def create_app(
             ) from exc
 
         duration_seconds = time.perf_counter() - start
+        latency_ms = round(duration_seconds * 1000.0, 3)
         serving_metrics.observe_prediction_duration(
             model_name=loaded.model_name,
             model_version=loaded.model_version,
             duration_seconds=duration_seconds,
         )
         items: list[BatchPredictItem] = []
-        for result in results:
+        for record_features, result in zip(records, results, strict=True):
             serving_metrics.record_prediction(
                 model_name=loaded.model_name,
                 model_version=loaded.model_version,
@@ -298,6 +328,21 @@ def create_app(
                 duration_seconds=None,
             )
             items.append(BatchPredictItem(**result))
+            audit_logger.enqueue(
+                build_inference_log_record(
+                    endpoint="/predict/batch",
+                    model_name=loaded.model_name,
+                    model_alias=loaded.model_alias,
+                    model_version=loaded.model_version,
+                    run_id=loaded.run_id,
+                    features=record_features,
+                    prediction=result["prediction"],
+                    predicted_label=result["predicted_label"],
+                    probability=result["probability"],
+                    probabilities=result["probabilities"],
+                    latency_ms=latency_ms,
+                )
+            )
 
         return BatchPredictResponse(
             predictions=items,
@@ -306,7 +351,7 @@ def create_app(
             model_alias=loaded.model_alias,
             model_version=loaded.model_version,
             run_id=loaded.run_id,
-            latency_ms=round(duration_seconds * 1000.0, 3),
+            latency_ms=latency_ms,
         )
 
     @app.post("/model/reload", response_model=HealthResponse)
@@ -343,6 +388,10 @@ def create_app(
 
     @app.get("/metrics")
     async def metrics_endpoint() -> Response:
+        await asyncio.to_thread(
+            serving_metrics.refresh_drift_metrics_from_file,
+            active_settings.drift_status_path,
+        )
         payload, content_type = serving_metrics.render()
         return Response(content=payload, media_type=content_type)
 

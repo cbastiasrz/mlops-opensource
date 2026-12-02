@@ -13,6 +13,10 @@ DEFAULT_MODEL_LOAD_MAX_RETRIES = 5
 DEFAULT_MODEL_LOAD_RETRY_DELAY_SECONDS = 2.0
 DEFAULT_MODEL_RELOAD_INTERVAL_SECONDS = 15.0
 DEFAULT_LOG_LEVEL = "INFO"
+DEFAULT_INFERENCE_LOG_ENABLED = True
+DEFAULT_INFERENCE_LOG_PATH = "/var/lib/mlops/inference_logs/predictions.jsonl"
+DEFAULT_INFERENCE_LOG_QUEUE_SIZE = 2048
+DEFAULT_DRIFT_STATUS_PATH = "/var/lib/mlops/monitoring_reports/latest_drift_status.json"
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,10 @@ class ServingSettings:
     model_load_retry_delay_seconds: float = DEFAULT_MODEL_LOAD_RETRY_DELAY_SECONDS
     model_reload_interval_seconds: float = DEFAULT_MODEL_RELOAD_INTERVAL_SECONDS
     log_level: str = DEFAULT_LOG_LEVEL
+    inference_log_enabled: bool = DEFAULT_INFERENCE_LOG_ENABLED
+    inference_log_path: str = DEFAULT_INFERENCE_LOG_PATH
+    inference_log_queue_size: int = DEFAULT_INFERENCE_LOG_QUEUE_SIZE
+    drift_status_path: str = DEFAULT_DRIFT_STATUS_PATH
 
     @property
     def model_uri(self) -> str:
@@ -98,6 +106,20 @@ def _read_float(
     return value
 
 
+def _read_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = env.get(key)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"true", "1", "yes"}:
+        return True
+    if normalized in {"false", "0", "no"}:
+        return False
+    raise ValueError(
+        f"Environment variable '{key}' must be a boolean ('true'/'1'/'yes' or 'false'/'0'/'no'), got {raw!r}."
+    )
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> ServingSettings:
     """Load and validate serving configuration from environment variables."""
     source = os.environ if env is None else env
@@ -138,4 +160,19 @@ def load_settings(env: Mapping[str, str] | None = None) -> ServingSettings:
             min_value=0.0,
         ),
         log_level=_read_str(source, "LOG_LEVEL", DEFAULT_LOG_LEVEL).upper(),
+        inference_log_enabled=_read_bool(
+            source, "INFERENCE_LOG_ENABLED", DEFAULT_INFERENCE_LOG_ENABLED
+        ),
+        inference_log_path=_read_str(
+            source, "INFERENCE_LOG_PATH", DEFAULT_INFERENCE_LOG_PATH
+        ),
+        inference_log_queue_size=_read_int(
+            source,
+            "INFERENCE_LOG_QUEUE_SIZE",
+            DEFAULT_INFERENCE_LOG_QUEUE_SIZE,
+            min_value=1,
+        ),
+        drift_status_path=_read_str(
+            source, "DRIFT_STATUS_PATH", DEFAULT_DRIFT_STATUS_PATH
+        ),
     )

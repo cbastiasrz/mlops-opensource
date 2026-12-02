@@ -33,8 +33,8 @@ COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /app
 
-RUN mkdir -p /app/src /home/appuser && \
-    chown -R appuser:appuser /app /home/appuser
+RUN mkdir -p /app/src /home/appuser /var/lib/mlops/inference_logs /var/lib/mlops/monitoring_reports && \
+    chown -R appuser:appuser /app /home/appuser /var/lib/mlops
 
 COPY --chown=appuser:appuser src/__init__.py /app/src/__init__.py
 COPY --chown=appuser:appuser src/api /app/src/api
