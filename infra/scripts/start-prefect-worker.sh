@@ -28,5 +28,8 @@ fi
 echo "[prefect-worker] Registering deployment on work pool '${WORK_POOL}'..."
 python /workspace/pipelines/flows/training_flow.py --register-deployment --work-pool "${WORK_POOL}"
 
+echo "[prefect-worker] Registering drift monitoring deployment on work pool '${WORK_POOL}'..."
+python /workspace/pipelines/flows/drift_monitoring_flow.py --register-deployment --work-pool "${WORK_POOL}" --cron "${DRIFT_MONITORING_CRON:-0 */6 * * *}"
+
 echo "[prefect-worker] Starting Prefect worker for pool '${WORK_POOL}'..."
 exec prefect worker start --pool "${WORK_POOL}"

@@ -23,8 +23,10 @@ RUN pip install --no-cache-dir -r /tmp/requirements-training.txt && \
     rm -f /tmp/requirements-training.txt
 
 RUN git config --system --add safe.directory /workspace && \
-    mkdir -p /workspace /tmp/dvc-cache /home/trainer/.cache /home/trainer/.prefect && \
-    chown -R trainer:trainer /workspace /tmp/dvc-cache /home/trainer
+    mkdir -p /workspace /tmp/dvc-cache /home/trainer/.cache /home/trainer/.prefect \
+        /var/lib/mlops/inference_logs /var/lib/mlops/monitoring_reports && \
+    chown -R trainer:trainer /workspace /tmp/dvc-cache /home/trainer \
+        /var/lib/mlops/inference_logs /var/lib/mlops/monitoring_reports
 
 WORKDIR /workspace
 
