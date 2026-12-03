@@ -169,3 +169,22 @@ def send_webhook_alert(
         "reason": "unexpected_http_status",
         "status_code": status_code,
     }
+
+
+def emit_drift_alert(
+    drift_summary: dict[str, Any],
+    *,
+    alerts_log_path: Path | str,
+    webhook_url: str | None = None,
+    severity: str = "warning",
+) -> dict[str, Any]:
+    """Build, persist, and optionally dispatch a structured drift alert."""
+    payload = build_drift_alert_payload(drift_summary, severity=severity)
+    written_path = write_alert_record(payload, alerts_log_path)
+    webhook_result = send_webhook_alert(payload, webhook_url=webhook_url)
+    return {
+        "alert_logged": True,
+        "alerts_path": str(written_path),
+        "webhook": webhook_result,
+    }
+

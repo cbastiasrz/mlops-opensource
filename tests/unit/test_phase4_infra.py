@@ -197,24 +197,39 @@ class TestPhase4Infrastructure(unittest.TestCase):
                 f"Named volume '{vol_name}' must be declared in top-level volumes:",
             )
 
-        serving_block = self.services["serving"]
-        self.assertNotRegex(
-            _strip_all_yaml_comments(serving_block),
-            r"\b(?:AWS|MINIO|MLFLOW_S3|DVC_S3|POSTGRES)_[A-Z0-9_]+\b",
-            "serving service must keep zero AWS_*, MINIO_*, MLFLOW_S3_*, DVC_S3_*, or POSTGRES_* env vars",
-        )
+        for svc_name in ("gateway", "runtime-sklearn", "runtime-gbdt", "runtime-onnx"):
+            svc_block = self.services[svc_name]
+            self.assertNotRegex(
+                _strip_all_yaml_comments(svc_block),
+                r"\b(?:AWS|MINIO|MLFLOW_S3|DVC_S3|AUDIT_S3|POSTGRES)_[A-Z0-9_]+\b",
+                f"{svc_name} must keep zero S3/MinIO/AWS/Postgres env vars",
+            )
 
     def test_prometheus_config_and_alert_rules(self) -> None:
         self.assertTrue(PROMETHEUS_CONFIG_FILE.is_file(), f"Missing {PROMETHEUS_CONFIG_FILE}")
         prom_cfg = _strip_all_yaml_comments(
             PROMETHEUS_CONFIG_FILE.read_text(encoding="utf-8")
         )
-        for target in ("serving:8000", "cadvisor:8080", "node-exporter:9100"):
+        for target in (
+            "gateway:8000",
+            "runtime-sklearn:8001",
+            "runtime-gbdt:8001",
+            "runtime-onnx:8001",
+            "audit-collector:8090",
+            "pushgateway:9091",
+            "cadvisor:8080",
+            "node-exporter:9100",
+        ):
             self.assertIn(
                 target,
                 prom_cfg,
                 f"Prometheus config must scrape target '{target}'",
             )
+        self.assertIn(
+            "honor_labels: true",
+            prom_cfg,
+            "Prometheus pushgateway scrape job must enable honor_labels: true",
+        )
         self.assertIn(
             "alert-rules.yml",
             prom_cfg,
@@ -227,8 +242,8 @@ class TestPhase4Infrastructure(unittest.TestCase):
         )
         for alert_name in (
             "HighInferenceLatencyP95",
-            "HighInferenceErrorRate",
-            "ServingModelUnloaded",
+            "LowModelCacheHitRatio",
+            "HighGatewayErrorRate",
             "SignificantDataDriftDetected",
         ):
             self.assertRegex(
@@ -396,8 +411,9 @@ class TestPhase4Infrastructure(unittest.TestCase):
             "GRAFANA_PORT",
             "GRAFANA_ADMIN_USER",
             "GRAFANA_ADMIN_PASSWORD",
-            "INFERENCE_LOG_ENABLED",
-            "INFERENCE_LOG_PATH",
+            "AUDIT_ENABLED",
+            "AUDIT_COLLECTOR_URL",
+            "PUSHGATEWAY_URL",
             "MONITORING_REPORTS_DIR",
             "DRIFT_STATUS_PATH",
             "DRIFT_MONITORING_CRON",

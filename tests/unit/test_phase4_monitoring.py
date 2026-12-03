@@ -9,7 +9,7 @@ import tempfile
 import types
 import unittest
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -26,13 +26,16 @@ from monitoring.evidently.drift import (  # noqa: E402
     KEY_DRIFT_FEATURES,
     _parse_evidently_report_dict,
     evaluate_drift_decision,
+    push_drift_metrics_to_pushgateway,
 )
-from src.api.config import load_settings  # noqa: E402
-from src.api.inference_logger import (  # noqa: E402
-    AsyncInferenceLogger,
-    build_inference_log_record,
-)
-from src.api.preprocessing import FEATURE_COLUMNS  # noqa: E402
+from src.audit_collector.config import load_audit_collector_settings  # noqa: E402
+from src.common.preprocessing import FEATURE_COLUMNS  # noqa: E402
+from src.runtime.config import load_runtime_settings  # noqa: E402
+
+HAS_PYARROW = importlib.util.find_spec("pyarrow") is not None
+HAS_PROMETHEUS = importlib.util.find_spec("prometheus_client") is not None
+HAS_HTTPX = importlib.util.find_spec("httpx") is not None
+HAS_PYDANTIC = importlib.util.find_spec("pydantic") is not None
 
 
 def _sample_features() -> dict[str, float]:
@@ -90,218 +93,171 @@ def _load_drift_flow_with_stubs():
             sys.modules[module_name] = saved_module
 
 
-class TestAsyncInferenceLogger(unittest.TestCase):
-    def test_build_inference_log_record_schema_and_utc_timestamp(self) -> None:
-        features = _sample_features()
-        non_utc_ts = datetime(2026, 6, 15, 10, 30, 0, tzinfo=timezone(timedelta(hours=-4)))
+class TestAsyncAuditAndPushgateway(unittest.TestCase):
+    @unittest.skipUnless(
+        HAS_PYARROW and HAS_PYDANTIC and HAS_PROMETHEUS,
+        "pyarrow, pydantic, and prometheus_client are required",
+    )
+    def test_parquet_writer_partitions_by_model_and_date(self) -> None:
+        from src.audit_collector.config import AuditCollectorSettings
+        from src.audit_collector.metrics import AuditCollectorMetrics
+        from src.audit_collector.writer import PartitionedParquetWriter
+        from src.common.contracts import AuditEvent
 
-        record = build_inference_log_record(
-            endpoint="/predict",
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            metrics = AuditCollectorMetrics()
+            writer = PartitionedParquetWriter(
+                AuditCollectorSettings(local_output_dir=Path(tmp_dir)),
+                metrics=metrics,
+            )
+            ev1 = AuditEvent(
+                timestamp="2026-06-15T14:30:00+00:00",
+                model_name="breast-cancer-classifier",
+                model_version="3",
+                runtime_group="runtime-ml-sklearn",
+                prediction=1,
+                predicted_label="benign",
+                probability=0.94,
+                latency_ms=4.5,
+                features_json=json.dumps(_sample_features()),
+            )
+            ev2 = AuditEvent(
+                timestamp="2026-06-15T14:31:00+00:00",
+                model_name="breast-cancer-xgb",
+                model_version="2",
+                runtime_group="runtime-ml-gbdt",
+                prediction=0,
+                predicted_label="malignant",
+                probability=0.88,
+                latency_ms=3.1,
+                features_json=json.dumps(_sample_features()),
+            )
+            add_res = writer.add_events([ev1, ev2])
+            self.assertEqual(add_res["accepted"], 2)
+            flush_res = writer.flush()
+            self.assertEqual(flush_res["flushed_records"], 2)
+            self.assertEqual(len(flush_res["files_written"]), 2)
+            self.assertTrue(
+                any("model_name=breast-cancer-classifier/dt=2026-06-15" in p for p in flush_res["files_written"])
+            )
+            self.assertTrue(
+                any("model_name=breast-cancer-xgb/dt=2026-06-15" in p for p in flush_res["files_written"])
+            )
+
+    @unittest.skipUnless(
+        HAS_HTTPX and HAS_PYDANTIC and HAS_PROMETHEUS,
+        "httpx, pydantic, and prometheus_client are required",
+    )
+    def test_async_audit_client_drops_when_disabled_or_queue_full(self) -> None:
+        from src.common.contracts import AuditEvent
+        from src.runtime.audit_client import AsyncAuditClient
+        from src.runtime.metrics import RuntimeMetrics
+
+        sample_event = AuditEvent(
             model_name="breast-cancer-classifier",
-            model_alias="champion",
-            model_version="3",
-            run_id="run-abc-123",
-            features=features,
-            prediction=1,
-            predicted_label="benign",
-            probability=0.94,
-            probabilities={"malignant": 0.06, "benign": 0.94},
-            latency_ms=4.5678,
-            timestamp=non_utc_ts,
-        )
-
-        expected_keys = {
-            "timestamp",
-            "endpoint",
-            "model_name",
-            "model_alias",
-            "model_version",
-            "run_id",
-            "features",
-            "prediction",
-            "predicted_label",
-            "probability",
-            "probabilities",
-            "latency_ms",
-        }
-        self.assertEqual(set(record.keys()), expected_keys)
-        parsed_ts = datetime.fromisoformat(record["timestamp"])
-        self.assertEqual(parsed_ts.tzinfo, UTC)
-        self.assertEqual(parsed_ts, datetime(2026, 6, 15, 14, 30, 0, tzinfo=UTC))
-        self.assertEqual(record["endpoint"], "/predict")
-        self.assertEqual(record["model_name"], "breast-cancer-classifier")
-        self.assertEqual(record["model_alias"], "champion")
-        self.assertEqual(record["model_version"], "3")
-        self.assertEqual(record["run_id"], "run-abc-123")
-        self.assertEqual(len(record["features"]), len(FEATURE_COLUMNS))
-        self.assertEqual(record["prediction"], 1)
-        self.assertEqual(record["predicted_label"], "benign")
-        self.assertAlmostEqual(record["probability"], 0.94)
-        self.assertEqual(record["probabilities"], {"malignant": 0.06, "benign": 0.94})
-        self.assertEqual(record["latency_ms"], 4.568)
-
-        default_ts_record = build_inference_log_record(
-            endpoint="/predict",
-            model_name="m",
-            model_alias="champion",
             model_version="1",
-            run_id="r1",
-            features={"mean radius": 12.0},
-            prediction=0,
-            predicted_label="malignant",
-            probability=None,
-            probabilities=None,
-            latency_ms=-1.0,
-        )
-        parsed_default_ts = datetime.fromisoformat(default_ts_record["timestamp"])
-        self.assertEqual(parsed_default_ts.tzinfo, UTC)
-        self.assertEqual(default_ts_record["latency_ms"], 0.0)
-        self.assertIsNone(default_ts_record["probability"])
-        self.assertIsNone(default_ts_record["probabilities"])
-
-    def test_async_logger_enqueues_drains_writes_jsonl_and_invokes_callback(self) -> None:
-        async def _run() -> None:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                log_file = Path(tmp_dir) / "nested" / "predictions.jsonl"
-                logged_counts: list[int] = []
-                dropped_counts: list[int] = []
-
-                audit_logger = AsyncInferenceLogger(
-                    log_file,
-                    enabled=True,
-                    max_queue_size=16,
-                    batch_size=2,
-                    on_logged=logged_counts.append,
-                    on_dropped=dropped_counts.append,
-                )
-                await audit_logger.start()
-                self.assertTrue(audit_logger.is_running)
-
-                features = _sample_features()
-                for idx in range(5):
-                    rec = build_inference_log_record(
-                        endpoint="/predict",
-                        model_name="breast-cancer-classifier",
-                        model_alias="champion",
-                        model_version="2",
-                        run_id=f"run-{idx}",
-                        features=features,
-                        prediction=idx % 2,
-                        predicted_label="benign" if idx % 2 else "malignant",
-                        probability=0.85,
-                        probabilities={"malignant": 0.15, "benign": 0.85},
-                        latency_ms=1.25,
-                    )
-                    self.assertTrue(audit_logger.enqueue(rec))
-
-                await audit_logger.stop()
-                self.assertFalse(audit_logger.is_running)
-                self.assertEqual(audit_logger.logged_count, 5)
-                self.assertEqual(audit_logger.dropped_count, 0)
-                self.assertEqual(sum(logged_counts), 5)
-                self.assertEqual(dropped_counts, [])
-
-                lines = log_file.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(lines), 5)
-                parsed = [json.loads(line) for line in lines]
-                self.assertEqual([item["run_id"] for item in parsed], [f"run-{i}" for i in range(5)])
-                self.assertEqual(len(parsed[0]["features"]), len(FEATURE_COLUMNS))
-
-        asyncio.run(_run())
-
-    def test_async_logger_drops_gracefully_when_disabled_not_started_or_queue_full(self) -> None:
-        sample_record = build_inference_log_record(
-            endpoint="/predict",
-            model_name="breast-cancer-classifier",
-            model_alias="champion",
-            model_version="1",
-            run_id="run-drop",
-            features={"mean radius": 14.0},
+            runtime_group="runtime-ml-sklearn",
             prediction=1,
             predicted_label="benign",
             probability=0.9,
-            probabilities={"malignant": 0.1, "benign": 0.9},
             latency_ms=1.0,
+            features_json='{"mean radius": 14.0}',
         )
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                # 1. Disabled logger
-                disabled_drops: list[int] = []
-                disabled_logger = AsyncInferenceLogger(
-                    Path(tmp_dir) / "disabled.jsonl",
-                    enabled=False,
-                    on_dropped=disabled_drops.append,
-                )
-                await disabled_logger.start()
-                self.assertFalse(disabled_logger.is_running)
-                self.assertFalse(disabled_logger.enqueue(sample_record))
-                self.assertEqual(disabled_logger.dropped_count, 1)
-                self.assertEqual(disabled_drops, [1])
+            disabled = AsyncAuditClient(
+                collector_url="http://audit-collector:8090",
+                runtime_group="runtime-ml-sklearn",
+                enabled=False,
+                metrics=RuntimeMetrics(),
+            )
+            await disabled.start()
+            self.assertFalse(disabled.enqueue(sample_event))
 
-                # 2. Not started logger
-                unstarted_drops: list[int] = []
-                unstarted_logger = AsyncInferenceLogger(
-                    Path(tmp_dir) / "unstarted.jsonl",
-                    enabled=True,
-                    on_dropped=unstarted_drops.append,
-                )
-                self.assertFalse(unstarted_logger.enqueue(sample_record))
-                self.assertEqual(unstarted_logger.dropped_count, 1)
-                self.assertEqual(unstarted_drops, [1])
+            import httpx
 
-                # 3. Queue full (enqueue synchronously before consumer task gets a turn)
-                full_drops: list[int] = []
-                full_logged: list[int] = []
-                bounded_path = Path(tmp_dir) / "bounded.jsonl"
-                bounded_logger = AsyncInferenceLogger(
-                    bounded_path,
-                    enabled=True,
-                    max_queue_size=1,
-                    on_logged=full_logged.append,
-                    on_dropped=full_drops.append,
-                )
-                await bounded_logger.start()
-                self.assertTrue(bounded_logger.enqueue(sample_record))
-                self.assertFalse(bounded_logger.enqueue(sample_record))
-                self.assertEqual(bounded_logger.dropped_count, 1)
-                self.assertEqual(full_drops, [1])
-
-                await bounded_logger.stop()
-                self.assertEqual(bounded_logger.logged_count, 1)
-                self.assertEqual(sum(full_logged), 1)
-                lines = bounded_path.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(lines), 1)
+            bounded = AsyncAuditClient(
+                collector_url="http://audit-collector:8090",
+                runtime_group="runtime-ml-sklearn",
+                enabled=True,
+                queue_size=1,
+                flush_interval_seconds=60.0,
+                metrics=RuntimeMetrics(),
+                transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={"accepted": 1})),
+            )
+            await bounded.start()
+            self.assertTrue(bounded.enqueue(sample_event))
+            self.assertFalse(bounded.enqueue(sample_event))
+            self.assertEqual(bounded.dropped_count, 1)
+            await bounded.stop()
 
         asyncio.run(_run())
 
+    @unittest.skipUnless(HAS_PROMETHEUS, "prometheus_client is required")
+    def test_push_drift_metrics_uses_grouping_key_without_duplicate_labels(self) -> None:
+        captured: dict[str, object] = {}
 
-class TestPhase4ServingConfig(unittest.TestCase):
-    def test_load_settings_phase4_env_overrides(self) -> None:
-        settings = load_settings(
+        def fake_push(url: str, *, job: str, registry: object, grouping_key: dict[str, str]) -> None:
+            captured["url"] = url
+            captured["job"] = job
+            captured["grouping_key"] = grouping_key
+            captured["registry"] = registry
+
+        values = push_drift_metrics_to_pushgateway(
+            pushgateway_url="http://pushgateway:9091",
+            model_name="breast-cancer-xgb",
+            runtime_group="runtime-ml-gbdt",
+            summary={
+                "dataset_drift_detected": True,
+                "alert_triggered": True,
+                "drifted_features_share": 0.4,
+                "drifted_features_count": 12,
+                "key_features_drifted_count": 5,
+                "timestamp_epoch": 1700000000,
+            },
+            push_fn=fake_push,
+        )
+        self.assertEqual(captured["url"], "http://pushgateway:9091")
+        self.assertEqual(captured["job"], "evidently_drift")
+        self.assertEqual(
+            captured["grouping_key"],
+            {"model_name": "breast-cancer-xgb", "runtime_group": "runtime-ml-gbdt"},
+        )
+        self.assertEqual(values["mlops_data_drift_detected"], 1.0)
+        self.assertAlmostEqual(values["mlops_data_drift_share"], 0.4)
+
+
+class TestPhase4AuditAndRuntimeConfig(unittest.TestCase):
+    def test_load_audit_and_runtime_settings_overrides(self) -> None:
+        rt = load_runtime_settings(
             {
-                "INFERENCE_LOG_ENABLED": "false",
-                "INFERENCE_LOG_PATH": "/tmp/custom/predictions.jsonl",
-                "INFERENCE_LOG_QUEUE_SIZE": "512",
-                "DRIFT_STATUS_PATH": "/tmp/custom/drift_status.json",
+                "AUDIT_ENABLED": "false",
+                "AUDIT_QUEUE_SIZE": "512",
+                "AUDIT_COLLECTOR_URL": "http://audit-collector:8090/",
             }
         )
-        self.assertFalse(settings.inference_log_enabled)
-        self.assertEqual(settings.inference_log_path, "/tmp/custom/predictions.jsonl")
-        self.assertEqual(settings.inference_log_queue_size, 512)
-        self.assertEqual(settings.drift_status_path, "/tmp/custom/drift_status.json")
+        self.assertFalse(rt.audit_enabled)
+        self.assertEqual(rt.audit_queue_size, 512)
+        self.assertEqual(rt.audit_collector_url, "http://audit-collector:8090")
 
-        enabled_yes = load_settings({"INFERENCE_LOG_ENABLED": "yes"})
-        self.assertTrue(enabled_yes.inference_log_enabled)
+        audit_cfg = load_audit_collector_settings(
+            {
+                "MINIO_AUDIT_BUCKET": "inference-logs",
+                "AUDIT_FLUSH_BATCH_SIZE": "100",
+                "AUDIT_FLUSH_INTERVAL_SECONDS": "2.5",
+            }
+        )
+        self.assertEqual(audit_cfg.s3_bucket, "inference-logs")
+        self.assertEqual(audit_cfg.flush_batch_size, 100)
+        self.assertAlmostEqual(audit_cfg.flush_interval_seconds, 2.5)
 
-    def test_load_settings_rejects_invalid_boolean_and_queue_size(self) -> None:
         with self.assertRaises(ValueError):
-            load_settings({"INFERENCE_LOG_ENABLED": "maybe"})
+            load_runtime_settings({"AUDIT_ENABLED": "maybe"})
 
         for bad_queue_size in ("0", "-10", "not-an-int"):
             with self.subTest(queue_size=bad_queue_size):
                 with self.assertRaises(ValueError):
-                    load_settings({"INFERENCE_LOG_QUEUE_SIZE": bad_queue_size})
+                    load_runtime_settings({"AUDIT_QUEUE_SIZE": bad_queue_size})
 
 
 class TestEvidentlyDriftLogic(unittest.TestCase):

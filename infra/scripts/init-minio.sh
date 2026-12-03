@@ -14,6 +14,9 @@ MINIO_POLICY_NAME="${MINIO_POLICY_NAME:-mlflow-artifacts-rw}"
 MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET:-dvc-storage}"
 MINIO_DVC_POLICY_NAME="${MINIO_DVC_POLICY_NAME:-dvc-storage-rw}"
 
+MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET:-inference-logs}"
+MINIO_AUDIT_POLICY_NAME="${MINIO_AUDIT_POLICY_NAME:-inference-logs-rw}"
+
 : "${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}"
 : "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}"
 : "${MLFLOW_S3_ACCESS_KEY:?MLFLOW_S3_ACCESS_KEY must be set}"
@@ -22,6 +25,7 @@ MINIO_DVC_POLICY_NAME="${MINIO_DVC_POLICY_NAME:-dvc-storage-rw}"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 MLFLOW_POLICY_FILE="${MLFLOW_S3_POLICY_FILE:-${SCRIPT_DIR}/mlflow-s3-policy.json}"
 DVC_POLICY_FILE="${DVC_S3_POLICY_FILE:-${SCRIPT_DIR}/dvc-s3-policy.json}"
+AUDIT_POLICY_FILE="${AUDIT_S3_POLICY_FILE:-${SCRIPT_DIR}/audit-s3-policy.json}"
 
 if [ ! -f "${MLFLOW_POLICY_FILE}" ]; then
     echo "[init-minio] Policy file not found: ${MLFLOW_POLICY_FILE}" >&2
@@ -92,6 +96,22 @@ if [ -n "${DVC_S3_ACCESS_KEY:-}" ] && [ -n "${DVC_S3_SECRET_KEY:-}" ]; then
         "${DVC_S3_SECRET_KEY}" \
         "${MINIO_DVC_POLICY_NAME}" \
         "${DVC_POLICY_FILE}"
+fi
+
+echo "[init-minio] Ensuring Audit bucket '${MINIO_AUDIT_BUCKET}' exists..."
+mc mb --ignore-existing "${MINIO_ALIAS}/${MINIO_AUDIT_BUCKET}"
+
+if [ -n "${AUDIT_S3_ACCESS_KEY:-}" ] && [ -n "${AUDIT_S3_SECRET_KEY:-}" ]; then
+    if [ ! -f "${AUDIT_POLICY_FILE}" ]; then
+        echo "[init-minio] Policy file not found: ${AUDIT_POLICY_FILE}" >&2
+        exit 1
+    fi
+    setup_bucket_and_user \
+        "${MINIO_AUDIT_BUCKET}" \
+        "${AUDIT_S3_ACCESS_KEY}" \
+        "${AUDIT_S3_SECRET_KEY}" \
+        "${MINIO_AUDIT_POLICY_NAME}" \
+        "${AUDIT_POLICY_FILE}"
 fi
 
 echo "[init-minio] MinIO initialization completed."

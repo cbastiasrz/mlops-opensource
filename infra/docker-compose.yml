@@ -73,10 +73,15 @@ services:
       DVC_S3_ACCESS_KEY: ${DVC_S3_ACCESS_KEY}
       DVC_S3_SECRET_KEY: ${DVC_S3_SECRET_KEY}
       DVC_S3_POLICY_FILE: /scripts/dvc-s3-policy.json
+      MINIO_AUDIT_BUCKET: ${MINIO_AUDIT_BUCKET:-inference-logs}
+      AUDIT_S3_ACCESS_KEY: ${AUDIT_S3_ACCESS_KEY}
+      AUDIT_S3_SECRET_KEY: ${AUDIT_S3_SECRET_KEY}
+      AUDIT_S3_POLICY_FILE: /scripts/audit-s3-policy.json
     volumes:
       - ./scripts/init-minio.sh:/scripts/init-minio.sh:ro
       - ./scripts/mlflow-s3-policy.json:/scripts/mlflow-s3-policy.json:ro
       - ./scripts/dvc-s3-policy.json:/scripts/dvc-s3-policy.json:ro
+      - ./scripts/audit-s3-policy.json:/scripts/audit-s3-policy.json:ro
     deploy:
       resources:
         limits:
@@ -132,6 +137,8 @@ services:
       - mlops-net
 
   jupyter:
+    profiles:
+      - experimentation
     build:
       context: ..
       dockerfile: docker/jupyter.Dockerfile
@@ -254,48 +261,282 @@ services:
     networks:
       - mlops-net
 
-  serving:
+  # --- Phase 5A: Multi-Model HTTP Gateway & Golden Runtimes -------------------
+  gateway:
+    image: mlops-gateway:${MLOPS_IMAGE_TAG:-0.5.0}
     build:
       context: ..
-      dockerfile: docker/serving.Dockerfile
+      dockerfile: docker/gateway.Dockerfile
       # Build-time only (host DNS resolution); runtime stays isolated on mlops-net.
+      network: host
+    restart: unless-stopped
+    depends_on:
+      runtime-sklearn:
+        condition: service_healthy
+      runtime-gbdt:
+        condition: service_healthy
+      runtime-onnx:
+        condition: service_healthy
+    environment:
+      MODEL_CATALOG_PATH: /app/models/catalog.yaml
+      GATEWAY_HOST: "0.0.0.0"
+      GATEWAY_PORT: "8000"
+      GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384M
+    networks:
+      - mlops-net
+
+  runtime-sklearn:
+    image: mlops-runtime-sklearn-worker:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-ml-sklearn.Dockerfile
+      target: worker
       network: host
     restart: unless-stopped
     depends_on:
       mlflow:
         condition: service_healthy
+      audit-collector:
+        condition: service_healthy
     environment:
+      RUNTIME_GROUP: runtime-ml-sklearn
       MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
       MLFLOW_HTTP_REQUEST_MAX_RETRIES: "1"
       MLFLOW_HTTP_REQUEST_TIMEOUT: "10"
-      SERVING_MODEL_NAME: ${SERVING_MODEL_NAME:-breast-cancer-classifier}
-      SERVING_MODEL_ALIAS: ${SERVING_MODEL_ALIAS:-champion}
-      SERVING_HOST: "0.0.0.0"
-      SERVING_PORT: "8000"
-      MODEL_LOAD_MAX_RETRIES: ${MODEL_LOAD_MAX_RETRIES:-3}
-      MODEL_LOAD_RETRY_DELAY_SECONDS: ${MODEL_LOAD_RETRY_DELAY_SECONDS:-1}
-      MODEL_RELOAD_INTERVAL_SECONDS: ${MODEL_RELOAD_INTERVAL_SECONDS:-5}
-      INFERENCE_LOG_ENABLED: ${INFERENCE_LOG_ENABLED:-true}
-      INFERENCE_LOG_PATH: ${INFERENCE_LOG_PATH:-/var/lib/mlops/inference_logs/predictions.jsonl}
-      INFERENCE_LOG_QUEUE_SIZE: ${INFERENCE_LOG_QUEUE_SIZE:-2048}
-      DRIFT_STATUS_PATH: ${DRIFT_STATUS_PATH:-/var/lib/mlops/monitoring_reports/latest_drift_status.json}
-      LOG_LEVEL: ${SERVING_LOG_LEVEL:-INFO}
-    ports:
-      - "127.0.0.1:${SERVING_PORT:-8000}:8000"
-    volumes:
-      - inference_logs:/var/lib/mlops/inference_logs
-      - monitoring_reports:/var/lib/mlops/monitoring_reports:ro
+      MODEL_CATALOG_PATH: /app/models/catalog.yaml
+      AUDIT_COLLECTOR_URL: ${AUDIT_COLLECTOR_URL:-http://audit-collector:8090}
+      AUDIT_ENABLED: ${AUDIT_ENABLED:-true}
+      WORKER_MAX_MODELS_IN_MEMORY: ${WORKER_MAX_MODELS_IN_MEMORY:-5}
+      WORKER_MAX_DISK_MODELS: ${WORKER_MAX_DISK_MODELS:-10}
+      ALIAS_REFRESH_TTL_SECONDS: ${ALIAS_REFRESH_TTL_SECONDS:-30}
+      RUNTIME_LOG_LEVEL: ${RUNTIME_LOG_LEVEL:-INFO}
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 20s
+      start_period: 15s
     deploy:
       resources:
         limits:
           cpus: "1.0"
           memory: 1G
+    networks:
+      - mlops-net
+
+  runtime-gbdt:
+    image: mlops-runtime-gbdt-worker:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-ml-gbdt.Dockerfile
+      target: worker
+      network: host
+    restart: unless-stopped
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      audit-collector:
+        condition: service_healthy
+    environment:
+      RUNTIME_GROUP: runtime-ml-gbdt
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "1"
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "10"
+      MODEL_CATALOG_PATH: /app/models/catalog.yaml
+      AUDIT_COLLECTOR_URL: ${AUDIT_COLLECTOR_URL:-http://audit-collector:8090}
+      AUDIT_ENABLED: ${AUDIT_ENABLED:-true}
+      WORKER_MAX_MODELS_IN_MEMORY: ${WORKER_MAX_MODELS_IN_MEMORY:-5}
+      WORKER_MAX_DISK_MODELS: ${WORKER_MAX_DISK_MODELS:-10}
+      ALIAS_REFRESH_TTL_SECONDS: ${ALIAS_REFRESH_TTL_SECONDS:-30}
+      RUNTIME_LOG_LEVEL: ${RUNTIME_LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    networks:
+      - mlops-net
+
+  runtime-onnx:
+    image: mlops-runtime-onnx-worker:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-dl-onnx.Dockerfile
+      target: worker
+      network: host
+    restart: unless-stopped
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      audit-collector:
+        condition: service_healthy
+    environment:
+      RUNTIME_GROUP: runtime-dl-onnx
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "1"
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "10"
+      MODEL_CATALOG_PATH: /app/models/catalog.yaml
+      AUDIT_COLLECTOR_URL: ${AUDIT_COLLECTOR_URL:-http://audit-collector:8090}
+      AUDIT_ENABLED: ${AUDIT_ENABLED:-true}
+      WORKER_MAX_MODELS_IN_MEMORY: ${WORKER_MAX_MODELS_IN_MEMORY:-5}
+      WORKER_MAX_DISK_MODELS: ${WORKER_MAX_DISK_MODELS:-10}
+      ALIAS_REFRESH_TTL_SECONDS: ${ALIAS_REFRESH_TTL_SECONDS:-30}
+      RUNTIME_LOG_LEVEL: ${RUNTIME_LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - mlops-net
+
+  # --- Ephemeral Trainer & Monitoring Images (built via --profile jobs) -------
+  runtime-sklearn-trainer:
+    profiles:
+      - jobs
+    image: mlops-runtime-sklearn-trainer:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-ml-sklearn.Dockerfile
+      target: trainer
+      network: host
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+    networks:
+      - mlops-net
+
+  runtime-gbdt-trainer:
+    profiles:
+      - jobs
+    image: mlops-runtime-gbdt-trainer:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-ml-gbdt.Dockerfile
+      target: trainer
+      network: host
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+    networks:
+      - mlops-net
+
+  runtime-onnx-trainer:
+    profiles:
+      - jobs
+    image: mlops-runtime-onnx-trainer:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-dl-onnx.Dockerfile
+      target: trainer
+      network: host
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+    networks:
+      - mlops-net
+
+  monitoring-evidently:
+    profiles:
+      - jobs
+    image: mlops-monitoring-evidently:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/monitoring-evidently.Dockerfile
+      network: host
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    networks:
+      - mlops-net
+
+  # --- Phase 5A: Decoupled Parquet Audit Collector & Pushgateway --------------
+  audit-collector:
+    image: mlops-audit-collector:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/audit-collector.Dockerfile
+      network: host
+    restart: unless-stopped
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      AUDIT_HOST: "0.0.0.0"
+      AUDIT_PORT: "8090"
+      AUDIT_S3_ENDPOINT_URL: ${AUDIT_S3_ENDPOINT_URL:-http://minio:9000}
+      MINIO_AUDIT_BUCKET: ${MINIO_AUDIT_BUCKET:-inference-logs}
+      AUDIT_S3_ACCESS_KEY: ${AUDIT_S3_ACCESS_KEY}
+      AUDIT_S3_SECRET_KEY: ${AUDIT_S3_SECRET_KEY}
+      AUDIT_FLUSH_INTERVAL_SECONDS: ${AUDIT_FLUSH_INTERVAL_SECONDS:-5}
+      AUDIT_LOG_LEVEL: ${AUDIT_LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384M
+    networks:
+      - mlops-net
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9091/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
     networks:
       - mlops-net
 
@@ -408,6 +649,7 @@ services:
 
 networks:
   mlops-net:
+    name: mlops-net
     driver: bridge
 
 volumes:

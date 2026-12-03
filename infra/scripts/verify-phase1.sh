@@ -23,7 +23,7 @@ set -a
 source "${ENV_FILE}"
 set +a
 
-COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
+COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" --profile experimentation)
 
 POSTGRES_USER="${POSTGRES_USER:-mlops}"
 POSTGRES_DB="${POSTGRES_DB:-postgres}"

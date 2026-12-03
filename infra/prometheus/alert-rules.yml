@@ -1,36 +1,50 @@
 groups:
-  - name: mlops_serving_and_drift_alerts
+  - name: mlops_multimodel_and_drift_alerts
     interval: 10s
     rules:
       - alert: HighInferenceLatencyP95
-        expr: histogram_quantile(0.95, sum(rate(inference_prediction_duration_seconds_bucket[5m])) by (le)) > 0.5
+        expr: histogram_quantile(0.95, sum(rate(inference_prediction_duration_seconds_bucket[5m])) by (le, model_name, runtime_group)) > 0.5
         for: 1m
         labels:
           severity: warning
-          service: serving
+          service: runtime
         annotations:
-          summary: "High P95 model inference latency (> 0.5s)"
-          description: "The 95th percentile inference duration has exceeded 0.5 seconds over the last 5 minutes (current value: {{ $value | printf \"%.3f\" }}s). Inspect model complexity, container CPU throttling, and serving load."
+          summary: "High P95 model inference latency (> 0.5s) for {{ $labels.model_name }}"
+          description: "The 95th percentile inference duration for model '{{ $labels.model_name }}' on '{{ $labels.runtime_group }}' exceeded 0.5s over the last 5 minutes (current value: {{ $value | printf \"%.3f\" }}s)."
 
-      - alert: HighInferenceErrorRate
-        expr: (sum(rate(http_requests_total{endpoint=~"/predict.*",status_code=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total{endpoint=~"/predict.*"}[5m])), 1e-9)) > 0.05
+      - alert: LowModelCacheHitRatio
+        expr: |
+          (
+            sum(rate(mlops_worker_cache_hits_total[5m])) by (model_name, runtime_group)
+            /
+            clamp_min(
+              sum(rate(mlops_worker_cache_hits_total[5m])) by (model_name, runtime_group)
+              + sum(rate(mlops_worker_cache_misses_total[5m])) by (model_name, runtime_group),
+              1e-9
+            )
+          ) < 0.7
+          and
+          (
+            sum(increase(mlops_worker_cache_hits_total[5m])) by (model_name, runtime_group)
+            + sum(increase(mlops_worker_cache_misses_total[5m])) by (model_name, runtime_group)
+          ) >= 10
+        for: 2m
+        labels:
+          severity: warning
+          service: runtime
+        annotations:
+          summary: "Low L1 model cache hit ratio (< 70%) for {{ $labels.model_name }}"
+          description: "Model '{{ $labels.model_name }}' on '{{ $labels.runtime_group }}' has a cache hit ratio below 70% under active traffic (current: {{ $value | humanizePercentage }}). Consider increasing WORKER_MAX_MODELS_IN_MEMORY or scaling replicas."
+
+      - alert: HighGatewayErrorRate
+        expr: (sum(rate(http_requests_total{endpoint=~"/v1/(models/.*|predict/multi)",status_code=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total{endpoint=~"/v1/(models/.*|predict/multi)"}[5m])), 1e-9)) > 0.05
         for: 1m
         labels:
           severity: critical
-          service: serving
+          service: gateway
         annotations:
-          summary: "High 5xx error rate on prediction endpoints (> 5%)"
-          description: "More than 5% of requests to /predict* endpoints returned HTTP 5xx over the last 5 minutes (current ratio: {{ $value | humanizePercentage }}). Check serving logs, model availability, and MLflow connectivity."
-
-      - alert: ServingModelUnloaded
-        expr: model_loaded == 0
-        for: 30s
-        labels:
-          severity: critical
-          service: serving
-        annotations:
-          summary: "Serving API has no model loaded in memory"
-          description: "The serving service is running in degraded mode (model_loaded == 0) for more than 30 seconds and will return HTTP 503 on prediction endpoints. Verify MLflow Model Registry health and the champion alias."
+          summary: "High 5xx error rate on Multi-Model Gateway endpoints (> 5%)"
+          description: "More than 5% of Gateway prediction requests returned HTTP 5xx over the last 5 minutes (current ratio: {{ $value | humanizePercentage }}). Inspect downstream Golden Runtimes and MLflow connectivity."
 
       - alert: SignificantDataDriftDetected
         expr: mlops_data_drift_detected == 1
@@ -39,5 +53,5 @@ groups:
           severity: warning
           service: monitoring
         annotations:
-          summary: "Significant data drift detected in production features"
-          description: "The latest Evidently drift monitoring run flagged significant feature distribution drift (mlops_data_drift_detected == 1). Review the drifted feature share (mlops_data_drift_share) and key drifted features (mlops_key_features_drifted_count) in Grafana/MLflow, and evaluate triggering an automated retraining pipeline."
+          summary: "Significant data drift detected for {{ $labels.model_name }} ({{ $labels.runtime_group }})"
+          description: "Evidently drift monitoring flagged significant feature distribution drift for model '{{ $labels.model_name }}' on '{{ $labels.runtime_group }}' (mlops_data_drift_detected == 1). Review mlops_data_drift_share and Evidently HTML reports in MLflow."

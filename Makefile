@@ -12,6 +12,7 @@ env-init:
 
 build:
 	$(COMPOSE) build
+	$(COMPOSE) --profile jobs build
 
 up:
 	$(COMPOSE) up -d
@@ -30,7 +31,8 @@ logs:
 	$(COMPOSE) logs -f --tail=100
 
 smoke-test:
-	$(COMPOSE) exec -T jupyter python /workspace/src/models/train_baseline.py
+	$(COMPOSE) --profile experimentation up -d jupyter
+	$(COMPOSE) --profile experimentation exec -T jupyter python /workspace/src/models/train_baseline.py
 
 lint:
 	ruff check src pipelines monitoring tests
@@ -57,7 +59,7 @@ verify-phase2:
 	bash infra/scripts/verify-phase2.sh
 
 serving-health:
-	curl -fsS "http://127.0.0.1:$${SERVING_PORT:-8000}/health"
+	curl -fsS "http://127.0.0.1:$${GATEWAY_PORT:-8000}/health"
 
 verify-phase3:
 	bash infra/scripts/verify-phase3.sh
