@@ -1,0 +1,278 @@
+version: "1"
+
+defaults:
+  model_alias: champion
+  schema_type: tabular_numeric
+  timeout_seconds: 15.0
+  max_batch_size: 1000
+  owner: mlops-platform
+  drift_thresholds:
+    stattest_threshold: 0.05
+    drift_share_threshold: 0.30
+    key_feature_drift_count_threshold: 3
+    min_current_rows: 20
+
+models:
+  - model_name: breast-cancer-classifier
+    model_alias: champion
+    runtime_group: runtime-ml-sklearn
+    runtime_url: http://runtime-sklearn:8001
+    loader_type: sklearn
+    train_image: mlops-runtime-sklearn-trainer:0.5.0
+    serve_image: mlops-runtime-sklearn-worker:0.5.0
+    train_module: src.models.train
+    training_pool: cpu_training_pool
+    schema_type: tabular_numeric
+    timeout_seconds: 15.0
+    max_batch_size: 1000
+    enabled: true
+    owner: mlops-platform
+    description: "RandomForestClassifier baseline on Wisconsin Breast Cancer dataset."
+    class_labels:
+      0: malignant
+      1: benign
+    feature_columns:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean smoothness
+      - mean compactness
+      - mean concavity
+      - mean concave points
+      - mean symmetry
+      - mean fractal dimension
+      - radius error
+      - texture error
+      - perimeter error
+      - area error
+      - smoothness error
+      - compactness error
+      - concavity error
+      - concave points error
+      - symmetry error
+      - fractal dimension error
+      - worst radius
+      - worst texture
+      - worst perimeter
+      - worst area
+      - worst smoothness
+      - worst compactness
+      - worst concavity
+      - worst concave points
+      - worst symmetry
+      - worst fractal dimension
+    drift_features:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean concavity
+      - mean concave points
+      - worst radius
+      - worst perimeter
+      - worst area
+      - worst concave points
+    drift_thresholds:
+      stattest_threshold: 0.05
+      drift_share_threshold: 0.30
+      key_feature_drift_count_threshold: 3
+      min_current_rows: 20
+
+  - model_name: breast-cancer-logreg
+    model_alias: champion
+    runtime_group: runtime-ml-sklearn
+    runtime_url: http://runtime-sklearn:8001
+    loader_type: sklearn
+    train_image: mlops-runtime-sklearn-trainer:0.5.0
+    serve_image: mlops-runtime-sklearn-worker:0.5.0
+    train_module: src.models.train_logreg
+    training_pool: cpu_training_pool
+    schema_type: tabular_numeric
+    timeout_seconds: 15.0
+    max_batch_size: 1000
+    enabled: true
+    owner: mlops-platform
+    description: "StandardScaler + LogisticRegression pipeline sharing runtime-ml-sklearn for LRU verification."
+    class_labels:
+      0: malignant
+      1: benign
+    feature_columns:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean smoothness
+      - mean compactness
+      - mean concavity
+      - mean concave points
+      - mean symmetry
+      - mean fractal dimension
+      - radius error
+      - texture error
+      - perimeter error
+      - area error
+      - smoothness error
+      - compactness error
+      - concavity error
+      - concave points error
+      - symmetry error
+      - fractal dimension error
+      - worst radius
+      - worst texture
+      - worst perimeter
+      - worst area
+      - worst smoothness
+      - worst compactness
+      - worst concavity
+      - worst concave points
+      - worst symmetry
+      - worst fractal dimension
+    drift_features:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean concavity
+      - mean concave points
+      - worst radius
+      - worst perimeter
+      - worst area
+      - worst concave points
+    drift_thresholds:
+      stattest_threshold: 0.05
+      drift_share_threshold: 0.30
+      key_feature_drift_count_threshold: 3
+      min_current_rows: 20
+
+  - model_name: breast-cancer-xgb
+    model_alias: champion
+    runtime_group: runtime-ml-gbdt
+    runtime_url: http://runtime-gbdt:8001
+    loader_type: xgboost
+    train_image: mlops-runtime-gbdt-trainer:0.5.0
+    serve_image: mlops-runtime-gbdt-worker:0.5.0
+    train_module: src.models.train_xgb
+    training_pool: cpu_training_pool
+    schema_type: tabular_numeric
+    timeout_seconds: 15.0
+    max_batch_size: 1000
+    enabled: true
+    owner: mlops-platform
+    description: "XGBoost gradient boosted trees classifier on isolated GBDT runtime."
+    class_labels:
+      0: malignant
+      1: benign
+    feature_columns:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean smoothness
+      - mean compactness
+      - mean concavity
+      - mean concave points
+      - mean symmetry
+      - mean fractal dimension
+      - radius error
+      - texture error
+      - perimeter error
+      - area error
+      - smoothness error
+      - compactness error
+      - concavity error
+      - concave points error
+      - symmetry error
+      - fractal dimension error
+      - worst radius
+      - worst texture
+      - worst perimeter
+      - worst area
+      - worst smoothness
+      - worst compactness
+      - worst concavity
+      - worst concave points
+      - worst symmetry
+      - worst fractal dimension
+    drift_features:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean concavity
+      - mean concave points
+      - worst radius
+      - worst perimeter
+      - worst area
+      - worst concave points
+    drift_thresholds:
+      stattest_threshold: 0.05
+      drift_share_threshold: 0.30
+      key_feature_drift_count_threshold: 3
+      min_current_rows: 20
+
+  - model_name: breast-cancer-mlp-onnx
+    model_alias: champion
+    runtime_group: runtime-dl-onnx
+    runtime_url: http://runtime-onnx:8001
+    loader_type: onnxruntime
+    train_image: mlops-runtime-onnx-trainer:0.5.0
+    serve_image: mlops-runtime-onnx-worker:0.5.0
+    train_module: src.models.train_onnx
+    training_pool: cpu_training_pool
+    schema_type: tabular_numeric
+    timeout_seconds: 15.0
+    max_batch_size: 1000
+    enabled: true
+    owner: mlops-platform
+    description: "Pure-NumPy MLP exported to ONNX with embedded standardization graph served on pure onnxruntime."
+    class_labels:
+      0: malignant
+      1: benign
+    feature_columns:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean smoothness
+      - mean compactness
+      - mean concavity
+      - mean concave points
+      - mean symmetry
+      - mean fractal dimension
+      - radius error
+      - texture error
+      - perimeter error
+      - area error
+      - smoothness error
+      - compactness error
+      - concavity error
+      - concave points error
+      - symmetry error
+      - fractal dimension error
+      - worst radius
+      - worst texture
+      - worst perimeter
+      - worst area
+      - worst smoothness
+      - worst compactness
+      - worst concavity
+      - worst concave points
+      - worst symmetry
+      - worst fractal dimension
+    drift_features:
+      - mean radius
+      - mean texture
+      - mean perimeter
+      - mean area
+      - mean concavity
+      - mean concave points
+      - worst radius
+      - worst perimeter
+      - worst area
+      - worst concave points
+    drift_thresholds:
+      stattest_threshold: 0.05
+      drift_share_threshold: 0.30
+      key_feature_drift_count_threshold: 3
+      min_current_rows: 20
