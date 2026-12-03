@@ -4,7 +4,7 @@ set -euo pipefail
 POSTGRES_ADMIN_USER="${POSTGRES_USER:-postgres}"
 POSTGRES_ADMIN_DB="${POSTGRES_DB:-postgres}"
 MLFLOW_DB="${MLFLOW_DB:-mlflow_db}"
-PREFECT_DB="${PREFECT_DB:-prefect_db}"
+AIRFLOW_DB="${AIRFLOW_DB:-airflow_db}"
 
 create_db_if_not_exists() {
     local db_name="$1"
@@ -21,6 +21,6 @@ EOSQL
 }
 
 create_db_if_not_exists "${MLFLOW_DB}"
-create_db_if_not_exists "${PREFECT_DB}"
+create_db_if_not_exists "${AIRFLOW_DB}"
 
 echo "[init-postgres] Database initialization completed."

@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
       MLFLOW_DB: ${MLFLOW_DB}
-      PREFECT_DB: ${PREFECT_DB}
+      AIRFLOW_DB: ${AIRFLOW_DB}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -177,33 +177,74 @@ services:
     networks:
       - mlops-net
 
-  prefect-server:
-    image: prefecthq/prefect:3.2.8-python3.11
+  # --- Phase 5B: Local Docker Socket Proxy & Apache Airflow 2.10 --------------
+  # Note: docker-proxy is strictly for local development with DockerOperator.
+  # Production/Kubernetes deployments use KubernetesPodOperator with minimal RBAC.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
     restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      POST: "1"
+      IMAGES: "1"
+      NETWORKS: "1"
+      INFO: "1"
+      AUTH: "0"
+      SECRETS: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      VOLUMES: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2375/_ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    networks:
+      - mlops-net
+
+  airflow-init:
+    image: mlops-airflow:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/airflow.Dockerfile
+      network: host
+    restart: "no"
     depends_on:
       postgres:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     environment:
-      PREFECT_SERVER_API_HOST: "0.0.0.0"
-      PREFECT_SERVER_API_PORT: "4200"
-      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${PREFECT_DB}
-      PREFECT_UI_API_URL: http://127.0.0.1:${PREFECT_PORT:-4200}/api
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      AIRFLOW_DB: ${AIRFLOW_DB:-airflow_db}
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${AIRFLOW_DB:-airflow_db}
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+      DVC_S3_ACCESS_KEY: ${DVC_S3_ACCESS_KEY}
+      DVC_S3_SECRET_KEY: ${DVC_S3_SECRET_KEY}
+      DVC_S3_ENDPOINT_URL: ${DVC_S3_ENDPOINT_URL:-http://minio:9000}
+      MINIO_DVC_BUCKET: ${MINIO_DVC_BUCKET:-dvc-storage}
+      AUDIT_S3_ACCESS_KEY: ${AUDIT_S3_ACCESS_KEY}
+      AUDIT_S3_SECRET_KEY: ${AUDIT_S3_SECRET_KEY}
+      AUDIT_S3_ENDPOINT_URL: ${AUDIT_S3_ENDPOINT_URL:-http://minio:9000}
+      MINIO_AUDIT_BUCKET: ${MINIO_AUDIT_BUCKET:-inference-logs}
     command:
-      - prefect
-      - server
-      - start
-      - --host
-      - "0.0.0.0"
-      - --port
-      - "4200"
-    ports:
-      - "127.0.0.1:${PREFECT_PORT:-4200}:4200"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4200/api/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 25s
+      - bash
+      - /opt/airflow/scripts/init-airflow.sh
     deploy:
       resources:
         limits:
@@ -212,52 +253,93 @@ services:
     networks:
       - mlops-net
 
-  prefect-worker:
-    build:
-      context: ..
-      dockerfile: docker/training.Dockerfile
-      # Build-time only (host DNS resolution); runtime stays isolated on mlops-net.
-      network: host
+  airflow-webserver:
+    image: mlops-airflow:${MLOPS_IMAGE_TAG:-0.5.0}
     restart: unless-stopped
     depends_on:
-      prefect-server:
+      postgres:
         condition: service_healthy
-      mlflow:
-        condition: service_healthy
-      minio-init:
+      airflow-init:
         condition: service_completed_successfully
     environment:
-      PREFECT_API_URL: ${PREFECT_API_URL:-http://prefect-server:4200/api}
-      PREFECT_WORK_POOL: ${PREFECT_WORK_POOL:-mlops-process-pool}
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${AIRFLOW_DB:-airflow_db}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY}
+      AIRFLOW__WEBSERVER__WORKERS: "2"
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
+      AIRFLOW_EXECUTION_BACKEND: ${AIRFLOW_EXECUTION_BACKEND:-docker}
+      DOCKER_HOST: tcp://docker-proxy:2375
+      DOCKER_NETWORK: ${DOCKER_NETWORK:-mlops-net}
+      MLOPS_IMAGE_TAG: ${MLOPS_IMAGE_TAG:-0.5.0}
+      IMAGE_REGISTRY: ${IMAGE_REGISTRY:-}
       MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
-      DVC_S3_ACCESS_KEY: ${DVC_S3_ACCESS_KEY}
-      DVC_S3_SECRET_KEY: ${DVC_S3_SECRET_KEY}
-      DVC_S3_ENDPOINT_URL: ${DVC_S3_ENDPOINT_URL:-http://minio:9000}
-      MINIO_DVC_BUCKET: ${MINIO_DVC_BUCKET:-dvc-storage}
-      INFERENCE_LOG_PATH: ${INFERENCE_LOG_PATH:-/var/lib/mlops/inference_logs/predictions.jsonl}
-      MONITORING_REPORTS_DIR: ${MONITORING_REPORTS_DIR:-/var/lib/mlops/monitoring_reports}
-      DRIFT_STATUS_PATH: ${DRIFT_STATUS_PATH:-/var/lib/mlops/monitoring_reports/latest_drift_status.json}
+      PUSHGATEWAY_URL: ${PUSHGATEWAY_URL:-http://pushgateway:9091}
       DRIFT_MONITORING_CRON: ${DRIFT_MONITORING_CRON:-0 */6 * * *}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
-      PYTHONPATH: /workspace
-    volumes:
-      - ..:/workspace
-      - inference_logs:/var/lib/mlops/inference_logs:ro
-      - monitoring_reports:/var/lib/mlops/monitoring_reports
+      MODEL_CATALOG_PATH: /opt/airflow/models/catalog.yaml
     command:
-      - bash
-      - /workspace/infra/scripts/start-prefect-worker.sh
+      - webserver
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
     healthcheck:
-      test: ["CMD", "python", "-c", "import glob, os, urllib.request; assert any('prefect' in open(p, 'rb').read().decode('utf-8', 'ignore') and 'worker' in open(p, 'rb').read().decode('utf-8', 'ignore') for p in glob.glob('/proc/[0-9]*/cmdline')); urllib.request.urlopen(os.environ['PREFECT_API_URL'].rstrip('/') + '/health', timeout=3)"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 15s
       timeout: 5s
-      retries: 10
+      retries: 12
       start_period: 30s
     deploy:
       resources:
         limits:
-          cpus: "2.0"
-          memory: 2G
+          cpus: "1.0"
+          memory: 1536M
+    networks:
+      - mlops-net
+
+  airflow-scheduler:
+    image: mlops-airflow:${MLOPS_IMAGE_TAG:-0.5.0}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      docker-proxy:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${AIRFLOW_DB:-airflow_db}
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+      AIRFLOW_EXECUTION_BACKEND: ${AIRFLOW_EXECUTION_BACKEND:-docker}
+      DOCKER_HOST: tcp://docker-proxy:2375
+      DOCKER_NETWORK: ${DOCKER_NETWORK:-mlops-net}
+      MLOPS_IMAGE_TAG: ${MLOPS_IMAGE_TAG:-0.5.0}
+      IMAGE_REGISTRY: ${IMAGE_REGISTRY:-}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      PUSHGATEWAY_URL: ${PUSHGATEWAY_URL:-http://pushgateway:9091}
+      DRIFT_MONITORING_CRON: ${DRIFT_MONITORING_CRON:-0 */6 * * *}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      MODEL_CATALOG_PATH: /opt/airflow/models/catalog.yaml
+    command:
+      - scheduler
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8974/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1536M
     networks:
       - mlops-net
 
@@ -657,5 +739,3 @@ volumes:
   minio_data:
   prometheus_data:
   grafana_data:
-  inference_logs:
-  monitoring_reports:

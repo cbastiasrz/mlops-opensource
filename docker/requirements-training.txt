@@ -1,8 +1,0 @@
-prefect==3.2.8
-dvc==3.67.1
-dvc-s3==3.3.0
-mlflow==2.19.0
-scikit-learn==1.6.1
-pandas==2.2.3
-numpy==2.0.2
-evidently==0.6.7
