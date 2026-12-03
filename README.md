@@ -2,6 +2,16 @@
 
 Infraestructura MLOps modular, reproducible e incremental basada en contenedores Docker.
 
+## Documentación y Guías Operativas
+
+| Guía | Descripción |
+| --- | --- |
+| [Guía de Setup del Repositorio](docs/setup-guide.md) | Requisitos, configuración de `infra/.env`, primer despliegue, verificación E2E y troubleshooting. |
+| [Guía de Integración de Modelos y Repos Externos](docs/model-integration-guide.md) | Flujos para integrar, servir y monitorear modelos desde otros repositorios o incorporar nuevos modelos a la plataforma. |
+| [Respaldo y Restauración](docs/backup-restore.md) | Procedimientos de backup (`pg_dump` + MinIO), simulacros de restauración (`--verify-drill`) y recuperación ante desastres. |
+| [Guía de Escalamiento (GPU / K3s)](docs/scaling-guide.md) | Habilitación de NVIDIA Container Toolkit y despliegue horizontal en K3s/Kubernetes con HPA. |
+| [Convenciones y Arquitectura](AGENTS.md) | Principios de seguridad, reproducibilidad, aislamiento de red y flujo de trabajo del repositorio. |
+
 ## Fase 1: Infraestructura Base y Tracking (MVP)
 
 La Fase 1 levanta el núcleo mínimo operativo para experimentar, registrar métricas/parámetros y persistir artefactos de modelos de forma segura y reproducible.
