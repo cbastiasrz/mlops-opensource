@@ -28,7 +28,7 @@ COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" --profile 
 POSTGRES_USER="${POSTGRES_USER:-mlops}"
 POSTGRES_DB="${POSTGRES_DB:-postgres}"
 MLFLOW_DB="${MLFLOW_DB:-mlflow_db}"
-PREFECT_DB="${PREFECT_DB:-prefect_db}"
+AIRFLOW_DB="${AIRFLOW_DB:-airflow_db}"
 MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET:-mlflow-artifacts}"
 MLFLOW_PORT="${MLFLOW_PORT:-5000}"
 
@@ -247,8 +247,8 @@ echo "[verify-phase1] Step 1/8: Building and starting Phase 1 stack..."
 echo "[verify-phase1] Step 2/8: Waiting for service healthchecks and minio-init..."
 wait_for_stack
 
-echo "[verify-phase1] Step 3/8: Verifying PostgreSQL databases '${MLFLOW_DB}' and '${PREFECT_DB}'..."
-for db in "${MLFLOW_DB}" "${PREFECT_DB}"; do
+echo "[verify-phase1] Step 3/8: Verifying PostgreSQL databases '${MLFLOW_DB}' and '${AIRFLOW_DB}'..."
+for db in "${MLFLOW_DB}" "${AIRFLOW_DB}"; do
     exists="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc "SELECT 1 FROM pg_database WHERE datname='${db}'")"
     if [[ "${exists}" != "1" ]]; then
         echo "[verify-phase1] ERROR: Database '${db}' does not exist in PostgreSQL." >&2

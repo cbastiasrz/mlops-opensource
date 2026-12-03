@@ -213,11 +213,11 @@ flowchart LR
 
 ## 4. Criterios de Aceptación (Go / No-Go)
 
-- [ ] `ruff check src monitoring airflow tests` sin errores y **100% de tests unitarios e integración en verde** (incluyendo validación de DAGs dentro de `mlops-airflow`).
-- [ ] **100% Open Source OSI** (cero Redis / licencias *source-available*, cero `:latest`, todo non-root y fijado con `==`, **10 imágenes CPU** publicadas con tags inmutables).
-- [ ] **4 modelos piloto en 3 runtimes aislados (`sklearn` RF + LogReg, `xgboost`, `onnxruntime` puro)** entrenados por Airflow en targets `trainer` aislados y servidos simultáneamente detrás del **mismo FastAPI Gateway** cumpliendo **< 15 s en frío, < 1 s en caliente y < 30 s en consultas multi-modelo en paralelo (`/v1/predict/multi`, con soporte de fallo parcial `207`)**.
-- [ ] **Evicción LRU + *singleflight*** verificados en vivo sobre `runtime-sklearn` (`mlops_worker_cache_evictions_total > 0`) + cero OOM + cero credenciales S3/DB en `gateway` ni `runtime-*`.
-- [ ] **Airflow 2.10** corriendo sin ninguna librería de ML instalada, credenciales exclusivamente vía Jinja templates / Kubernetes `Secret`, abstracción probada para `docker` (`mount_tmp_dir=False`) y `kubernetes` (`secret_ref`), y migración limpia sobre `pg_data` existente o vacío.
-- [ ] **Auditoría Parquet particionada** (`features_json`) en MinIO (`inference-logs`) vía `audit-collector` HTTP + **drift Evidently** en contenedor independiente (aislando `DVC_S3_*` y `AUDIT_S3_*`) publicando a **Prometheus Pushgateway** + **Grafana** parametrizado por `$runtime_group` y `$model_name`.
-- [ ] **Backup y simulacro de restauración (`--verify-drill`)** pasando con paridad real sobre `mlflow_db`, tablas estables de `airflow_db` y los 3 buckets de MinIO.
-- [ ] **Persistencia completa** tras `docker compose down` y `docker compose up -d`.
+- [x] `ruff check src monitoring airflow tests` sin errores y **100% de tests unitarios e integración en verde** (incluyendo validación de DAGs dentro de `mlops-airflow`).
+- [x] **100% Open Source OSI** (cero Redis / licencias *source-available*, cero `:latest`, todo non-root y fijado con `==`, **10 imágenes CPU** publicadas con tags inmutables).
+- [x] **4 modelos piloto en 3 runtimes aislados (`sklearn` RF + LogReg, `xgboost`, `onnxruntime` puro)** entrenados por Airflow en targets `trainer` aislados y servidos simultáneamente detrás del **mismo FastAPI Gateway** cumpliendo **< 15 s en frío, < 1 s en caliente y < 30 s en consultas multi-modelo en paralelo (`/v1/predict/multi`, con soporte de fallo parcial `207`)**.
+- [x] **Evicción LRU + *singleflight*** verificados en vivo sobre `runtime-sklearn` (`mlops_worker_cache_evictions_total > 0`) + cero OOM + cero credenciales S3/DB en `gateway` ni `runtime-*`.
+- [x] **Airflow 2.10** corriendo sin ninguna librería de ML instalada, credenciales exclusivamente vía Jinja templates / Kubernetes `Secret`, abstracción probada para `docker` (`mount_tmp_dir=False`) y `kubernetes` (`secret_ref`), y migración limpia sobre `pg_data` existente o vacío.
+- [x] **Auditoría Parquet particionada** (`features_json`) en MinIO (`inference-logs`) vía `audit-collector` HTTP + **drift Evidently** en contenedor independiente (aislando `DVC_S3_*` y `AUDIT_S3_*`) publicando a **Prometheus Pushgateway** + **Grafana** parametrizado por `$runtime_group` y `$model_name`.
+- [x] **Backup y simulacro de restauración (`--verify-drill`)** pasando con paridad real sobre `mlflow_db`, tablas estables de `airflow_db` y los 3 buckets de MinIO.
+- [x] **Persistencia completa** tras `docker compose down` y `docker compose up -d`.
