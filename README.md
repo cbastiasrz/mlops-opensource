@@ -10,6 +10,7 @@ Infraestructura MLOps modular, reproducible e incremental basada en contenedores
 | [Guía de Integración de Modelos y Repos Externos](docs/model-integration-guide.md) | Flujos para integrar, servir y monitorear modelos desde otros repositorios o incorporar nuevos modelos a la plataforma. |
 | [Respaldo y Restauración](docs/backup-restore.md) | Procedimientos de backup (`pg_dump` + MinIO), simulacros de restauración (`--verify-drill`) y recuperación ante desastres. |
 | [Guía de Escalamiento (GPU / K3s)](docs/scaling-guide.md) | Habilitación de NVIDIA Container Toolkit y despliegue horizontal en K3s/Kubernetes con HPA. |
+| [Plan de Fase 5 (Multi-Modelo y Airflow)](docs/phase5-multimodel-airflow-plan.md) | Plan de evolución a arquitectura multi-modelo con dependencias heterogéneas (Gateway + Redis + Workers LRU + Golden Runtimes) y reemplazo de Prefect por Apache Airflow. |
 | [Convenciones y Arquitectura](AGENTS.md) | Principios de seguridad, reproducibilidad, aislamiento de red y flujo de trabajo del repositorio. |
 
 ## Fase 1: Infraestructura Base y Tracking (MVP)
