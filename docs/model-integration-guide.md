@@ -9,10 +9,10 @@ Esta guía describe la arquitectura, los contratos técnicos y el procedimiento 
 La plataforma centraliza el ciclo de vida completo de los modelos detrás de APIs estándar sobre la red Docker aislada `mlops-net` (o el namespace `mlops` en K3s):
 
 - **Tracking y Model Registry (`mlflow`)**: servidor MLflow con PostgreSQL (`mlflow_db`) como *backend store* y proxy de artefactos `--serve-artifacts` hacia MinIO (`s3://${MINIO_MLFLOW_BUCKET}`).
-- **Almacenamiento de objetos y datos (`minio` + `postgres`)**: MinIO almacena artefactos MLflow (`mlflow-artifacts`) y datos versionados con DVC (`dvc-storage`) con usuarios IAM dedicados de mínimos privilegios.
-- **Orquestación (`prefect-server` + `prefect-worker`)**: ejecuta flujos de entrenamiento y monitoreo de drift sobre el work pool `mlops-process-pool`.
-- **Inferencia (`serving` / `serving-<modelo>`)**: microservicios stateless en FastAPI que consumen `models:/<model_name>@champion` vía HTTP desde MLflow.
-- **Observabilidad y Drift (`prometheus`, `grafana`, `cadvisor`, `node-exporter`, `Evidently AI`)**: recolección de métricas `/metrics`, dashboards aprovisionados automáticamente y auditoría asíncrona de inferencias en JSONL.
+- **Almacenamiento de objetos y datos (`minio` + `postgres`)**: MinIO almacena artefactos MLflow (`mlflow-artifacts`), datos DVC (`dvc-storage`) y auditoría Parquet particionada (`inference-logs`) con políticas IAM dedicadas de mínimos privilegios.
+- **Orquestación agnóstica (`airflow-webserver` + `airflow-scheduler`)**: Apache Airflow 2.10.5 ejecuta tareas aisladas en contenedores (`DockerOperator` en local / `KubernetesPodOperator` en K3s/GKE/EKS) a partir de `models/catalog.yaml`.
+- **Inferencia multi-modelo (`gateway` + `runtime-sklearn` / `runtime-gbdt` / `runtime-onnx` / `runtime-torch-gpu`)**: un único FastAPI Gateway enruta por HTTP asíncrono (incluyendo `POST /v1/predict/multi` en paralelo) hacia los Golden Runtimes con caché LRU de 2 niveles + *singleflight*.
+- **Observabilidad y Drift (`audit-collector`, `monitoring-evidently`, `pushgateway`, `prometheus`, `grafana`)**: auditoría Parquet no bloqueante en MinIO, detección de drift aislada con push de métricas por `(model_name, runtime_group)` a Prometheus Pushgateway y dashboard Grafana parametrizado por `$runtime_group` y `$model_name`.
 
 ```mermaid
 flowchart LR

@@ -2,7 +2,7 @@
 
 Esta guía documenta paso a paso cómo instalar, configurar, desplegar, verificar y operar la plataforma **MLOps Open Source sobre Docker** desde un clon limpio del repositorio.
 
-La plataforma implementa el ciclo de vida completo de Machine Learning en contenedores aislados sobre la red Docker `mlops-net`: experimentación (**JupyterLab**), tracking y Model Registry (**MLflow** con proxy `--serve-artifacts`), almacenamiento (**PostgreSQL** + **MinIO**), versionado de datos (**DVC**), orquestación (**Prefect**), inferencia productiva (**FastAPI**), observabilidad (**Prometheus**, **Grafana**, **cAdvisor**, **Node Exporter**), detección de drift (**Evidently AI**) y respaldos verificables.
+La plataforma implementa el ciclo de vida completo de Machine Learning multi-modelo en contenedores aislados sobre la red Docker `mlops-net`: experimentación opcional (**JupyterLab** bajo perfil `experimentation`), tracking y Model Registry (**MLflow** con proxy `--serve-artifacts`), almacenamiento (**PostgreSQL** + **MinIO**), versionado de datos (**DVC**), orquestación agnóstica (**Apache Airflow 2.10.5**), inferencia multi-modelo (**FastAPI Gateway** + **Golden Runtimes** `sklearn`/`gbdt`/`onnx` con caché LRU + *singleflight*), auditoría Parquet (**Audit Collector**), observabilidad (**Prometheus**, **Pushgateway**, **Grafana**, **cAdvisor**, **Node Exporter**), detección de drift (**Evidently AI** aislado) y respaldos verificables.
 
 ---
 
@@ -14,8 +14,8 @@ La plataforma implementa el ciclo de vida completo de Machine Learning en conten
 | --- | --- | --- |
 | **Sistema Operativo** | Linux (Ubuntu 22.04/24.04, Debian 12 o equivalente) | Recomendado para soporte nativo de Docker, cAdvisor y Node Exporter (`/` y `/proc` montados en solo lectura). |
 | **CPU** | 4 vCPU | Los límites combinados de `infra/docker-compose.yml` están calibrados para ejecución local estable. |
-| **Memoria RAM** | 16 GB RAM | Permite ejecutar simultáneamente las 4 fases (DB, MinIO, MLflow, Jupyter, Prefect, FastAPI y stack de observabilidad). |
-| **Almacenamiento** | 100 GB SSD | Espacio para imágenes Docker, volúmenes persistentes (`pg_data`, `minio_data`, `prometheus_data`, `grafana_data`, `inference_logs`, `monitoring_reports`) y respaldos. |
+| **Memoria RAM** | 16 GB RAM | Calibrado para ejecutar la Fase 5 completa (PostgreSQL, MinIO, MLflow, Apache Airflow 2.10, Gateway, 3 Golden Runtimes, Audit Collector, Pushgateway y stack de observabilidad; Jupyter en perfil opcional `experimentation`). |
+| **Almacenamiento** | 100 GB SSD | Espacio para las 10 imágenes CPU, volúmenes persistentes (`pg_data`, `minio_data`, `prometheus_data`, `grafana_data`) y respaldos. |
 
 ### Herramientas Requeridas en el Host
 

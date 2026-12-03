@@ -2,8 +2,8 @@
 
 Esta guía documenta cómo generar respaldos verificables, ejecutar simulacros seguros y no destructivos de restauración y realizar una recuperación completa ante desastres para los componentes con estado (*stateful*) de la plataforma MLOps:
 
-- **PostgreSQL** (`mlflow_db` para metadatos de tracking y Model Registry de MLflow, `prefect_db` para el historial de orquestación de Prefect).
-- **MinIO** (`mlflow-artifacts` para modelos y artefactos serializados, `dvc-storage` para datasets versionados con DVC).
+- **PostgreSQL** (`mlflow_db` para metadatos de tracking y Model Registry de MLflow, `airflow_db` para metadatos y pools de Apache Airflow).
+- **MinIO** (`mlflow-artifacts` para modelos y artefactos serializados, `dvc-storage` para datasets versionados con DVC, `inference-logs` para auditoría Parquet particionada).
 
 ---
 
@@ -16,10 +16,11 @@ backups/20261202_213000/
 ├── manifest.sha256
 ├── postgres/
 │   ├── mlflow_db.sql.gz
-│   └── prefect_db.sql.gz
+│   └── airflow_db.sql.gz
 └── minio/
     ├── mlflow-artifacts/
-    └── dvc-storage/
+    ├── dvc-storage/
+    └── inference-logs/
 ```
 
 Propiedades de seguridad y reproducibilidad:
@@ -73,11 +74,10 @@ make restore-drill
 
 Qué valida `--verify-drill`:
 1. Comprueba el hash de cada archivo contra `manifest.sha256` (`sha256sum -c`).
-2. Crea una base de datos temporal en PostgreSQL llamada `mlflow_db_restore_drill` (que siempre se elimina al salir mediante `trap ... EXIT`).
-3. Restaura `postgres/mlflow_db.sql.gz` dentro de `mlflow_db_restore_drill`.
-4. Compara y exige paridad exacta en el conteo de filas de `experiments`, `runs`, `registered_models` y `model_versions` contra la base activa `mlflow_db`.
-5. Verifica la integridad gzip de `postgres/prefect_db.sql.gz`.
-6. Compara todos los objetos respaldados en `minio/mlflow-artifacts` (incluyendo artefactos `MLmodel`) y `minio/dvc-storage` (incluyendo objetos `files/md5/`) contra los buckets vivos de MinIO.
+2. Crea bases de datos temporales `mlflow_db_restore_drill` y `airflow_db_restore_drill` (ambas eliminadas automáticamente al salir mediante `trap ... EXIT`).
+3. Restaura `postgres/mlflow_db.sql.gz` y `postgres/airflow_db.sql.gz` en sus respectivas bases temporales.
+4. Compara y exige paridad exacta en `mlflow_db` (`experiments`, `runs`, `registered_models`, `model_versions`) y en tablas estables de `airflow_db` (`dag`, `slot_pool`, `alembic_version`).
+5. Compara todos los objetos respaldados en `minio/mlflow-artifacts` (`MLmodel`), `minio/dvc-storage` (`files/md5/`) y `minio/inference-logs` (`.parquet`) contra los 3 buckets vivos de MinIO.
 
 ---
 

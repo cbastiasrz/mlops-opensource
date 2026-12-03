@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
+import importlib.util
 import json
 import os
 import sys
 import tempfile
-import types
 import unittest
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -40,57 +38,6 @@ HAS_PYDANTIC = importlib.util.find_spec("pydantic") is not None
 
 def _sample_features() -> dict[str, float]:
     return {col: float(idx + 1) * 0.5 for idx, col in enumerate(FEATURE_COLUMNS)}
-
-
-@contextmanager
-def _load_drift_flow_with_stubs():
-    stubbed: dict[str, types.ModuleType] = {}
-
-    if "prefect" not in sys.modules:
-        prefect_mod = types.ModuleType("prefect")
-        deployments_mod = types.ModuleType("prefect.deployments")
-
-        def _identity_decorator(*args, **kwargs):
-            def _wrap(fn):
-                return fn
-
-            return _wrap
-
-        prefect_mod.flow = _identity_decorator
-        prefect_mod.task = _identity_decorator
-        deployments_mod.run_deployment = MagicMock()
-        prefect_mod.deployments = deployments_mod
-        stubbed["prefect"] = prefect_mod
-        stubbed["prefect.deployments"] = deployments_mod
-
-    if "mlflow" not in sys.modules:
-        mlflow_mod = types.ModuleType("mlflow")
-        mlflow_mod.set_tracking_uri = MagicMock()
-        mlflow_mod.set_experiment = MagicMock()
-        mlflow_mod.start_run = MagicMock()
-        mlflow_mod.log_params = MagicMock()
-        mlflow_mod.set_tags = MagicMock()
-        mlflow_mod.log_metrics = MagicMock()
-        mlflow_mod.log_artifact = MagicMock()
-        stubbed["mlflow"] = mlflow_mod
-
-    module_name = "pipelines.flows.drift_monitoring_flow"
-    saved_module = sys.modules.get(module_name)
-    for name, mod in stubbed.items():
-        sys.modules[name] = mod
-
-    try:
-        if module_name in sys.modules:
-            yield importlib.reload(sys.modules[module_name])
-        else:
-            yield importlib.import_module(module_name)
-    finally:
-        for name in stubbed:
-            sys.modules.pop(name, None)
-        if saved_module is None:
-            sys.modules.pop(module_name, None)
-        else:
-            sys.modules[module_name] = saved_module
 
 
 class TestAsyncAuditAndPushgateway(unittest.TestCase):
@@ -439,134 +386,6 @@ class TestEvidentlyAlerting(unittest.TestCase):
         decoded_body = json.loads(sent_request.data.decode("utf-8"))
         self.assertEqual(decoded_body["event"], "model_data_drift_detected")
         self.assertIn("text", decoded_body)
-
-
-class TestDriftMonitoringFlowOrchestration(unittest.TestCase):
-    def test_flow_orchestrates_four_tasks_and_respects_auto_retraining_flag(self) -> None:
-        with _load_drift_flow_with_stubs() as mod:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                tmp_path = Path(tmp_dir)
-                drift_summary_stub = {
-                    "status": "drift_detected",
-                    "dataset_drift_detected": True,
-                    "drifted_features_share": 0.5,
-                    "drifted_features_count": 15,
-                    "total_features_count": 30,
-                    "key_features_drifted_count": 5,
-                    "key_features_drifted": list(KEY_DRIFT_FEATURES[:5]),
-                    "reference_rows": 455,
-                    "current_rows": 60,
-                    "missing_values_share": 0.0,
-                    "alert_triggered": True,
-                    "mlflow_run_id": "mlflow-drift-run-1",
-                }
-
-                # Case A: auto_trigger_retraining=False -> logs alert, skips retraining
-                call_order_a: list[str] = []
-
-                def fake_ref(**kwargs):
-                    call_order_a.append("load_reference")
-                    return {"reference_path": str(tmp_path / "train.csv"), "row_count": 455}
-
-                def fake_logs(**kwargs):
-                    call_order_a.append("load_logs")
-                    return {
-                        "inference_log_path": str(tmp_path / "predictions.jsonl"),
-                        "exists": True,
-                        "row_count": 60,
-                    }
-
-                def fake_analysis(**kwargs):
-                    call_order_a.append("run_analysis")
-                    return dict(drift_summary_stub)
-
-                alerts_path_a = tmp_path / "alerts_a.jsonl"
-                with (
-                    patch.object(mod, "load_reference_data_task", side_effect=fake_ref),
-                    patch.object(mod, "load_production_logs_task", side_effect=fake_logs),
-                    patch.object(mod, "run_evidently_analysis_task", side_effect=fake_analysis),
-                    patch.object(
-                        mod,
-                        "send_webhook_alert",
-                        return_value={"sent": False, "reason": "webhook_not_configured"},
-                    ),
-                    patch.object(mod, "_trigger_retraining_deployment") as mock_trigger_a,
-                ):
-                    result_a = mod.drift_monitoring_pipeline_flow(
-                        reports_dir=str(tmp_path),
-                        alerts_path=str(alerts_path_a),
-                        auto_trigger_retraining=False,
-                    )
-
-                self.assertEqual(call_order_a, ["load_reference", "load_logs", "run_analysis"])
-                self.assertTrue(result_a["alerting"]["alert_triggered"])
-                self.assertTrue(result_a["alerting"]["alert_logged"])
-                self.assertEqual(result_a["alerting"]["severity"], "critical")
-                self.assertFalse(result_a["alerting"]["retraining_triggered"])
-                mock_trigger_a.assert_not_called()
-                self.assertTrue(alerts_path_a.is_file())
-                self.assertEqual(len(alerts_path_a.read_text(encoding="utf-8").splitlines()), 1)
-
-                # Case B: auto_trigger_retraining=True -> logs alert AND triggers retraining
-                alerts_path_b = tmp_path / "alerts_b.jsonl"
-                with (
-                    patch.object(mod, "load_reference_data_task", side_effect=fake_ref),
-                    patch.object(mod, "load_production_logs_task", side_effect=fake_logs),
-                    patch.object(mod, "run_evidently_analysis_task", side_effect=fake_analysis),
-                    patch.object(
-                        mod,
-                        "send_webhook_alert",
-                        return_value={"sent": True, "reason": "delivered", "status_code": 200},
-                    ),
-                    patch.object(
-                        mod,
-                        "_trigger_retraining_deployment",
-                        return_value={
-                            "retraining_triggered": True,
-                            "retraining_deployment": mod.DEFAULT_TRAINING_DEPLOYMENT_NAME,
-                            "retraining_flow_run_id": "flow-run-999",
-                        },
-                    ) as mock_trigger_b,
-                ):
-                    result_b = mod.drift_monitoring_pipeline_flow(
-                        reports_dir=str(tmp_path),
-                        alerts_path=str(alerts_path_b),
-                        auto_trigger_retraining=True,
-                    )
-
-                mock_trigger_b.assert_called_once_with(mod.DEFAULT_TRAINING_DEPLOYMENT_NAME)
-                self.assertTrue(result_b["alerting"]["alert_triggered"])
-                self.assertTrue(result_b["alerting"]["retraining_triggered"])
-                self.assertEqual(result_b["alerting"]["retraining_flow_run_id"], "flow-run-999")
-                self.assertTrue(alerts_path_b.is_file())
-
-                # Case C: no drift alert -> no alert file written, no retraining triggered
-                no_drift_summary = {
-                    **drift_summary_stub,
-                    "status": "ok",
-                    "dataset_drift_detected": False,
-                    "alert_triggered": False,
-                }
-                alerts_path_c = tmp_path / "alerts_c.jsonl"
-                with (
-                    patch.object(mod, "load_reference_data_task", side_effect=fake_ref),
-                    patch.object(mod, "load_production_logs_task", side_effect=fake_logs),
-                    patch.object(
-                        mod, "run_evidently_analysis_task", return_value=no_drift_summary
-                    ),
-                    patch.object(mod, "_trigger_retraining_deployment") as mock_trigger_c,
-                ):
-                    result_c = mod.drift_monitoring_pipeline_flow(
-                        reports_dir=str(tmp_path),
-                        alerts_path=str(alerts_path_c),
-                        auto_trigger_retraining=True,
-                    )
-
-                mock_trigger_c.assert_not_called()
-                self.assertFalse(result_c["alerting"]["alert_triggered"])
-                self.assertFalse(result_c["alerting"]["alert_logged"])
-                self.assertFalse(result_c["alerting"]["retraining_triggered"])
-                self.assertFalse(alerts_path_c.exists())
 
 
 if __name__ == "__main__":

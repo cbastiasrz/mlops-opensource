@@ -1,44 +1,47 @@
 # AGENTS.md — Guía de Arquitectura y Convenciones del Repositorio
 
-Este repositorio implementa una plataforma MLOps 100% open source sobre Docker siguiendo un enfoque modular, reproducible e incremental.
+Este repositorio implementa una plataforma MLOps **100% open source (licencias OSI)** sobre Docker y Kubernetes siguiendo un enfoque modular, multi-modelo, reproducible e incremental.
 
 ## Principios de Arquitectura
 
-1. **Modularidad**: Cada servicio cumple una responsabilidad única y se comunica mediante APIs estándar a través de la red Docker dedicada (`mlops-net`).
+1. **Modularidad y 100% Licencias OSI**:
+   - Cada servicio cumple una responsabilidad única y se comunica mediante APIs HTTP estándar a través de la red Docker dedicada (`mlops-net`, `name: mlops-net`).
+   - Prohibido introducir dependencias *source-available* (cero Redis).
 2. **Reproducibilidad**:
-   - Versiones exactas fijadas en todas las imágenes base de Docker (prohibido usar `:latest`).
-   - Dependencias de Python fijadas con versiones exactas en `docker/requirements-*.txt` y `pyproject.toml` / `uv.lock`.
-3. **Separación de entornos**:
-   - Experimentación (`jupyter`) separada de tracking (`mlflow`), almacenamiento (`minio`, `postgres`), entrenamiento/orquestación (`prefect-server`, `prefect-worker`), inferencia (`serving`) y observabilidad (`prometheus`, `grafana`, `cadvisor`, `node-exporter`).
+   - Versiones exactas fijadas en todas las imágenes base de Docker y manifiestos Kubernetes (prohibido usar `:latest`).
+   - Dependencias de Python fijadas con versiones exactas (`==`) en `docker/requirements-*.txt`, `docker/runtimes/requirements-*.txt` y restricciones oficiales de Airflow `2.10.5`.
+3. **Separación de entornos y Golden Runtimes**:
+   - Experimentación (`jupyter`, perfil opcional `experimentation`) separada de tracking (`mlflow`), almacenamiento (`minio`, `postgres`), orquestación agnóstica (`airflow-webserver`, `airflow-scheduler`), enrutamiento HTTP (`gateway`, cero deps ML/DL), inferencia multi-modelo aislada (`runtime-sklearn`, `runtime-gbdt`, `runtime-onnx`, `runtime-torch-gpu`), auditoría Parquet (`audit-collector`), drift aislado (`monitoring-evidently`) y observabilidad (`prometheus`, `pushgateway`, `grafana`, `cadvisor`, `node-exporter`).
+   - Cada Golden Runtime separa explícitamente su target liviano `worker` (serving HTTP) del target `trainer` (entrenamiento, DVC y exportación).
 4. **Seguridad y manejo de secretos**:
    - Prohibido commitear archivos `.env`, `infra/.env`, `.dvc/config.local` o credenciales reales en Git.
    - Documentar todas las variables requeridas en `infra/.env.example`.
-   - Enlazar todos los puertos publicados al host estrictamente a `127.0.0.1`.
-   - Ejecutar contenedores propios con usuarios sin privilegios de `root` (incluyendo `docker/training.Dockerfile` y `docker/serving.Dockerfile`).
-5. **Proxy de artefactos en MLflow (`--serve-artifacts`)**:
-   - MLflow actúa como proxy centralizado de artefactos hacia MinIO usando credenciales S3 dedicadas de mínimos privilegios (`MLFLOW_S3_ACCESS_KEY` / `MLFLOW_S3_SECRET_KEY`), nunca credenciales root.
-   - El entorno de experimentación (`jupyter`), el worker de entrenamiento (`prefect-worker`) y el servicio de inferencia (`serving`) usan `MLFLOW_TRACKING_URI=http://mlflow:5000` para operar vía proxy `--serve-artifacts` y **no** deben recibir `MLFLOW_S3_*` ni `MINIO_ROOT_*` (y `serving` tampoco recibe `DVC_S3_*`, `AWS_*` ni `POSTGRES_*`).
-6. **Versionado de datos con DVC y aislamiento S3**:
-   - Solo se versionan en Git los punteros `.dvc` (`data/**/*.dvc`), `dvc.yaml`, `dvc.lock` y `.dvc/config` (sin credenciales). Los datasets crudos/procesados (`data/raw/`, `data/processed/`) y `.dvc/config.local` deben permanecer ignorados.
-   - El acceso de DVC a MinIO usa el bucket dedicado `dvc-storage` y credenciales S3 de mínimos privilegios (`DVC_S3_ACCESS_KEY` / `DVC_S3_SECRET_KEY`) regidas por `infra/scripts/dvc-s3-policy.json`, aisladas únicamente a las operaciones de DVC.
-7. **Orquestación con Prefect y promoción de modelos**:
-   - `prefect-server` se conecta únicamente a `prefect_db` en PostgreSQL y no recibe credenciales de MinIO/AWS.
-   - `prefect-worker` ejecuta flujos como usuario non-root con `deploy.resources.limits` y healthchecks reales.
-   - La promoción automática en MLflow Model Registry asigna `staging` al superar umbrales mínimos de calidad y solo actualiza el alias `champion` cuando el candidato supera estrictamente al `champion` vigente (o inicializa el primero), registrando la referencia exacta del dataset DVC.
-8. **Serving (Inferencia) con FastAPI y CI/CD**:
-   - El servicio `serving` se construye mediante multi-stage build (`docker/serving.Dockerfile`) usando dependencias ligeras fijadas en `docker/requirements-serving.txt` (`mlflow-skinny`, `fastapi`, `pydantic` v2, `prometheus-client`) y usuario non-root (`appuser`).
-   - Carga el modelo por alias desde MLflow Model Registry (`models:/<model>@champion`), valida payloads estrictamente con Pydantic v2 (HTTP `422` ante entradas inválidas), expone `/health`, `/health/live`, `/predict`, `/predict/batch`, `/model/reload` y `/metrics`, y responde `503` en modo degradado ante indisponibilidad temporal de MLflow sin caer en crash-loop.
-   - El pipeline `.github/workflows/ci-cd.yml` ejecuta linters (`ruff`) y pruebas unitarias/integración antes de construir y publicar la imagen en GHCR con etiquetas inmutables (SHA y semver, sin `:latest`).
-9. **Observabilidad, Detección de Drift, Respaldos y Escalamiento**:
-   - Prometheus (`prom/prometheus`) recolecta métricas de `serving`, `cadvisor` y `node-exporter` y evalúa reglas de alerta (`infra/prometheus/alert-rules.yml`); Grafana (`grafana/grafana`) provisiona automáticamente el datasource Prometheus y el dashboard `monitoring/dashboards/mlops-observability.json`, ambos expuestos únicamente en `127.0.0.1`.
-   - El servicio `serving` registra entradas y predicciones de forma estrictamente asíncrona y no bloqueante (`src/api/inference_logger.py`, cola acotada en memoria + volumen compartido `inference_logs`) sin recibir credenciales de PostgreSQL ni MinIO/AWS.
-   - Un flujo programado en Prefect (`pipelines/flows/drift_monitoring_flow.py`) ejecuta Evidently AI (`evidently==0.6.7`) sobre `KEY_DRIFT_FEATURES` con umbrales explícitos, genera reportes HTML/JSON, emite alertas estructuradas/webhook y expone las métricas de drift a Prometheus (`mlops_data_drift_detected`, `mlops_data_drift_share`).
-   - Los respaldos y simulacros de restauración (`infra/scripts/backup.sh` y `infra/scripts/restore.sh --verify-drill`) validan volcados reales `pg_dump` y objetos MinIO con manifiesto SHA-256; el escalamiento GPU/K3s se prepara en `infra/docker-compose.gpu.yml` e `infra/k8s/`.
+   - Enlazar todos los puertos publicados al host estrictamente a `127.0.0.1` (`runtime-*`, `audit-collector`, `pushgateway` y `docker-proxy` permanecen internos en `mlops-net`).
+   - Ejecutar todos los contenedores propios como usuarios non-root (`appuser` UID 1000 o `airflow` UID 50000).
+5. **Proxy de artefactos en MLflow (`--serve-artifacts`) y aislamiento S3**:
+   - MLflow actúa como proxy centralizado de artefactos hacia MinIO usando credenciales S3 de mínimos privilegios (`MLFLOW_S3_ACCESS_KEY` / `MLFLOW_S3_SECRET_KEY`), nunca credenciales root.
+   - `gateway`, `runtime-*` y `jupyter` **nunca** reciben `AWS_*`, `MINIO_*`, `MLFLOW_S3_*`, `DVC_S3_*`, `AUDIT_S3_*` ni `POSTGRES_*`.
+   - `audit-collector` recibe únicamente `AUDIT_S3_*` regidas por `infra/scripts/audit-s3-policy.json` (solo bucket `inference-logs`).
+6. **Versionado de datos con DVC**:
+   - Solo se versionan en Git los punteros `.dvc` (`data/**/*.dvc`), `dvc.yaml`, `dvc.lock` y `.dvc/config` (sin credenciales).
+   - El acceso de DVC usa el bucket `dvc-storage` y credenciales `DVC_S3_*` regidas por `infra/scripts/dvc-s3-policy.json`, aisladas al subproceso `dvc pull`.
+7. **Orquestación agnóstica con Apache Airflow 2.10.5**:
+   - Airflow (`airflow-webserver`, `airflow-scheduler`) se conecta únicamente a `airflow_db`, **nunca** instala librerías de ML/DL ni recibe `MINIO_ROOT_*` o `MLFLOW_S3_*`.
+   - Los DAGs en `airflow/dags/` son 100% portables entre Docker Compose (`DockerOperator`, `mount_tmp_dir=False`, credenciales vía Jinja templates `{{ conn.dvc_s3.* }}` / `{{ conn.audit_s3.* }}`, nunca `BaseHook.get_connection()` en tiempo de parseo) y Kubernetes (`KubernetesPodOperator`, `random_name_suffix=True`, `Secret`).
+   - `docker-socket-proxy` (`tecnativa/docker-socket-proxy:0.3.0`) es exclusivo para desarrollo local; en producción/K8s se utiliza `KubernetesPodOperator` con RBAC mínimo.
+8. **Serving Multi-Modelo HTTP Directo, Caché LRU + *Singleflight* y CI/CD**:
+   - `gateway` valida payloads dinámicamente contra `models/catalog.yaml` y enruta por HTTP asíncrono (`httpx.AsyncClient`) hacia los Golden Runtimes, incluyendo `POST /v1/predict/multi` con fan-out paralelo y soporte de fallo parcial (`200` / `207 Multi-Status`).
+   - Cada runtime implementa caché LRU de 2 niveles (L1 RAM/VRAM + L2 disco atómico) con patrón *singleflight* (lock por modelo) y descarga uniforme por `mlflow.artifacts.download_artifacts(...)` + carga nativa (`onnxruntime.InferenceSession` sin requerir el paquete `onnx` en `worker`).
+   - `.github/workflows/ci-cd.yml` ejecuta `ruff` + pruebas unitarias e integración antes de construir, verificar (non-root + smoke imports + tests de DAGs en `mlops-airflow`) y publicar las **10 imágenes CPU** en GHCR con tags inmutables (sin `:latest`).
+9. **Auditoría Parquet, Drift vía Pushgateway, Respaldos y Escalamiento**:
+   - Los runtimes envían eventos de auditoría de forma asíncrona no bloqueante hacia `audit-collector`, que persiste Parquet particionado (`model_name=<nombre>/dt=YYYY-MM-DD/*.parquet`, esquema estable `features_json`) en `s3://inference-logs`.
+   - `monitoring-evidently` aísla `evidently==0.6.7`, separa `DVC_S3_*` de `AUDIT_S3_*`, registra reportes HTML/JSON en MLflow y empuja métricas por `grouping_key={"model_name", "runtime_group"}` a `prom/pushgateway:v1.11.0` (`honor_labels: true` en Prometheus).
+   - `infra/scripts/backup.sh` y `infra/scripts/restore.sh --verify-drill` validan paridad real sobre `mlflow_db`, tablas estables de `airflow_db` (`dag`, `slot_pool`, `alembic_version`) y los 3 buckets MinIO (`mlflow-artifacts`, `dvc-storage`, `inference-logs`).
+   - Los manifiestos Kubernetes multi-modelo viven en `infra/k8s/multimodel/` y el soporte GPU en `infra/docker-compose.gpu.yml`.
 10. **Gestión de recursos y persistencia**:
-   - Definir `deploy.resources.limits` en `infra/docker-compose.yml` para cada servicio.
-   - Usar volúmenes persistentes nombrados (`pg_data`, `minio_data`, `prometheus_data`, `grafana_data`, `inference_logs`, `monitoring_reports`) y healthchecks reales en todos los servicios.
+    - Definir `deploy.resources.limits` en `infra/docker-compose.yml` calibrados para hosts de 15–16 GiB RAM, volúmenes persistentes nombrados (`pg_data`, `minio_data`, `prometheus_data`, `grafana_data`) y healthchecks reales en todos los servicios.
 
 ## Flujo de Trabajo
 
-- Usar el `Makefile` en la raíz para operar el stack (`make env-init`, `make build`, `make up`, `make down`, `make ps`, `make logs`, `make smoke-test`, `make lint`, `make test-unit`, `make test-integration`, `make verify-phase1`, `make dvc-push`, `make dvc-pull`, `make prefect-run`, `make verify-phase2`, `make serving-health`, `make verify-phase3`, `make drift-run`, `make backup`, `make restore-drill`, `make verify-phase4`).
+- Operar el stack mediante `Makefile` (`make env-init`, `make build`, `make up`, `make down`, `make ps`, `make logs`, `make smoke-test`, `make lint`, `make test-unit`, `make test-integration`, `make dvc-push`, `make dvc-pull`, `make airflow-train`, `make airflow-drift`, `make serving-health`, `make backup`, `make restore-drill`, `make verify-phase1` .. `make verify-phase5`).
 - Realizar commits pequeños, atómicos y verificables por cada punto completado.

@@ -14,8 +14,10 @@ if str(REPO_ROOT) not in sys.path:
 COMPOSE_FILE = REPO_ROOT / "infra" / "docker-compose.yml"
 GPU_COMPOSE_FILE = REPO_ROOT / "infra" / "docker-compose.gpu.yml"
 ENV_EXAMPLE_FILE = REPO_ROOT / "infra" / ".env.example"
-TRAINING_REQUIREMENTS = REPO_ROOT / "docker" / "requirements-training.txt"
-START_WORKER_SCRIPT = REPO_ROOT / "infra" / "scripts" / "start-prefect-worker.sh"
+EVIDENTLY_REQUIREMENTS = (
+    REPO_ROOT / "docker" / "runtimes" / "requirements-monitoring-evidently.txt"
+)
+DRIFT_DAG_FILE = REPO_ROOT / "airflow" / "dags" / "dag_drift_monitoring.py"
 BACKUP_SCRIPT = REPO_ROOT / "infra" / "scripts" / "backup.sh"
 RESTORE_SCRIPT = REPO_ROOT / "infra" / "scripts" / "restore.sh"
 VERIFY_PHASE4_SCRIPT = REPO_ROOT / "infra" / "scripts" / "verify-phase4.sh"
@@ -30,14 +32,13 @@ GRAFANA_DASHBOARDS_PROVISIONING_FILE = (
 GRAFANA_DASHBOARD_JSON = (
     REPO_ROOT / "monitoring" / "dashboards" / "mlops-observability.json"
 )
-K8S_DEPLOYMENT_FILE = REPO_ROOT / "infra" / "k8s" / "serving-deployment.yaml"
-K8S_SERVICE_FILE = REPO_ROOT / "infra" / "k8s" / "serving-service.yaml"
-K8S_HPA_FILE = REPO_ROOT / "infra" / "k8s" / "serving-hpa.yaml"
+K8S_DEPLOYMENT_FILE = REPO_ROOT / "infra" / "k8s" / "multimodel" / "gateway-deployment.yaml"
+K8S_SERVICE_FILE = REPO_ROOT / "infra" / "k8s" / "multimodel" / "gateway-service.yaml"
+K8S_HPA_FILE = REPO_ROOT / "infra" / "k8s" / "multimodel" / "gateway-hpa.yaml"
 BACKUP_RESTORE_DOC = REPO_ROOT / "docs" / "backup-restore.md"
 SCALING_GUIDE_DOC = REPO_ROOT / "docs" / "scaling-guide.md"
 MAKEFILE = REPO_ROOT / "Makefile"
 MONITORING_DIR = REPO_ROOT / "monitoring"
-DRIFT_FLOW_FILE = REPO_ROOT / "pipelines" / "flows" / "drift_monitoring_flow.py"
 
 PHASE4_MONITORING_SERVICES = (
     "prometheus",
@@ -188,8 +189,6 @@ class TestPhase4Infrastructure(unittest.TestCase):
         for vol_name in (
             "prometheus_data",
             "grafana_data",
-            "inference_logs",
-            "monitoring_reports",
         ):
             self.assertRegex(
                 volumes_block,
@@ -310,22 +309,18 @@ class TestPhase4Infrastructure(unittest.TestCase):
             "Dashboard must include Node Exporter host resource queries",
         )
 
-    def test_training_requirements_and_worker_startup_register_drift_monitoring(self) -> None:
-        self.assertTrue(TRAINING_REQUIREMENTS.is_file(), f"Missing {TRAINING_REQUIREMENTS}")
-        reqs = TRAINING_REQUIREMENTS.read_text(encoding="utf-8")
+    def test_evidently_requirements_and_airflow_drift_dag_registered(self) -> None:
+        self.assertTrue(EVIDENTLY_REQUIREMENTS.is_file(), f"Missing {EVIDENTLY_REQUIREMENTS}")
+        reqs = EVIDENTLY_REQUIREMENTS.read_text(encoding="utf-8")
         self.assertRegex(
             reqs,
             r"(?m)^evidently==[^\s#]+$",
-            "docker/requirements-training.txt must pin evidently==<version>",
+            "requirements-monitoring-evidently.txt must pin evidently==<version>",
         )
 
-        self.assertTrue(START_WORKER_SCRIPT.is_file(), f"Missing {START_WORKER_SCRIPT}")
-        worker_script = START_WORKER_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn(
-            "drift_monitoring_flow.py",
-            worker_script,
-            "start-prefect-worker.sh must register drift_monitoring_flow.py",
-        )
+        self.assertTrue(DRIFT_DAG_FILE.is_file(), f"Missing {DRIFT_DAG_FILE}")
+        dag_text = DRIFT_DAG_FILE.read_text(encoding="utf-8")
+        self.assertIn("monitoring.evidently.drift", dag_text)
 
     def test_backup_restore_and_verify_phase4_scripts(self) -> None:
         for script_path in (BACKUP_SCRIPT, RESTORE_SCRIPT, VERIFY_PHASE4_SCRIPT):
@@ -414,8 +409,6 @@ class TestPhase4Infrastructure(unittest.TestCase):
             "AUDIT_ENABLED",
             "AUDIT_COLLECTOR_URL",
             "PUSHGATEWAY_URL",
-            "MONITORING_REPORTS_DIR",
-            "DRIFT_STATUS_PATH",
             "DRIFT_MONITORING_CRON",
             "ALERT_WEBHOOK_URL",
         }
@@ -436,8 +429,8 @@ class TestPhase4Infrastructure(unittest.TestCase):
     def test_phase4_python_static_security_audit(self) -> None:
         py_files = sorted(MONITORING_DIR.rglob("*.py"))
         self.assertTrue(py_files, "No Python files found under monitoring/")
-        self.assertTrue(DRIFT_FLOW_FILE.is_file(), f"Missing {DRIFT_FLOW_FILE}")
-        py_files.append(DRIFT_FLOW_FILE)
+        self.assertTrue(DRIFT_DAG_FILE.is_file(), f"Missing {DRIFT_DAG_FILE}")
+        py_files.append(DRIFT_DAG_FILE)
 
         for py_file in py_files:
             content = py_file.read_text(encoding="utf-8")

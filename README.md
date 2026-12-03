@@ -10,7 +10,7 @@ Infraestructura MLOps modular, reproducible e incremental basada en contenedores
 | [Guía de Integración de Modelos y Repos Externos](docs/model-integration-guide.md) | Flujos para integrar, servir y monitorear modelos desde otros repositorios o incorporar nuevos modelos a la plataforma. |
 | [Respaldo y Restauración](docs/backup-restore.md) | Procedimientos de backup (`pg_dump` + MinIO), simulacros de restauración (`--verify-drill`) y recuperación ante desastres. |
 | [Guía de Escalamiento (GPU / K3s)](docs/scaling-guide.md) | Habilitación de NVIDIA Container Toolkit y despliegue horizontal en K3s/Kubernetes con HPA. |
-| [Plan de Fase 5 (Multi-Modelo y Airflow)](docs/phase5-multimodel-airflow-plan.md) | Plan de evolución a arquitectura multi-modelo con dependencias heterogéneas (Gateway + Redis + Workers LRU + Golden Runtimes) y reemplazo de Prefect por Apache Airflow. |
+| [Plan de Fase 5 (Multi-Modelo y Airflow)](docs/phase5-multimodel-airflow-plan.md) | Arquitectura multi-modelo HTTP directo (Gateway + Golden Runtimes LRU/Singleflight + Audit Collector Parquet + Pushgateway) y orquestación con Apache Airflow 2.10.5. |
 | [Convenciones y Arquitectura](AGENTS.md) | Principios de seguridad, reproducibilidad, aislamiento de red y flujo de trabajo del repositorio. |
 
 ## Fase 1: Infraestructura Base y Tracking (MVP)
@@ -31,10 +31,10 @@ Todos los servicios publicados al host se enlazan exclusivamente a `127.0.0.1`:
 | Servicio | Puerto por defecto | URL Local |
 | --- | --- | --- |
 | Grafana | `3000` | `http://127.0.0.1:3000` |
-| Prefect UI / API | `4200` | `http://127.0.0.1:4200` |
 | MLflow UI / API | `5000` | `http://127.0.0.1:5000` |
-| FastAPI Serving | `8000` | `http://127.0.0.1:8000` |
-| JupyterLab | `8888` | `http://127.0.0.1:8888` |
+| Multi-Model FastAPI Gateway | `8000` | `http://127.0.0.1:8000` |
+| Apache Airflow UI / API | `8080` | `http://127.0.0.1:8080` |
+| JupyterLab *(perfil `experimentation`)* | `8888` | `http://127.0.0.1:8888` |
 | MinIO S3 API | `9000` | `http://127.0.0.1:9000` |
 | MinIO Console | `9001` | `http://127.0.0.1:9001` |
 | Prometheus | `9090` | `http://127.0.0.1:9090` |
@@ -51,20 +51,22 @@ make restart          # Reinicia el stack (down + up)
 make ps               # Muestra el estado de los servicios
 make logs             # Sigue los logs de los servicios
 make smoke-test       # Ejecuta src/models/train_baseline.py dentro de jupyter
-make lint             # Ejecuta Ruff sobre src/, pipelines/ y tests/
+make lint             # Ejecuta Ruff sobre src/, monitoring/, airflow/ y tests/
 make test-unit        # Ejecuta pruebas unitarias locales
-make test-integration # Ejecuta pruebas de integración de la API con pytest
+make test-integration # Ejecuta pruebas de integración multi-modelo con pytest
 make verify-phase1    # Ejecuta la verificación end-to-end de la Fase 1
 make dvc-push         # Sincroniza datasets versionados con DVC hacia MinIO (dvc-storage)
 make dvc-pull         # Descarga datasets versionados con DVC desde MinIO (dvc-storage)
-make prefect-run      # Dispara una ejecución del deployment de entrenamiento en Prefect
+make airflow-train    # Dispara dag_model_training en Apache Airflow (4 modelos piloto)
+make airflow-drift    # Dispara dag_drift_monitoring en Apache Airflow (Evidently + Pushgateway)
 make verify-phase2    # Ejecuta la verificación end-to-end de la Fase 2
-make serving-health   # Consulta el estado /health del servicio FastAPI de inferencia
+make serving-health   # Consulta el estado /health del FastAPI Gateway multi-modelo
 make verify-phase3    # Ejecuta la verificación end-to-end de la Fase 3
-make drift-run        # Dispara el flujo de monitoreo de drift con Evidently AI en Prefect
-make backup           # Respalda PostgreSQL (pg_dump) y buckets MinIO con manifiesto SHA-256
+make drift-run        # Alias de make airflow-drift
+make backup           # Respalda PostgreSQL (mlflow_db, airflow_db) y los 3 buckets MinIO
 make restore-drill    # Ejecuta un simulacro seguro de restauración sobre el último respaldo
 make verify-phase4    # Ejecuta la verificación end-to-end de la Fase 4
+make verify-phase5    # Ejecuta la verificación end-to-end de la Fase 5 (Multi-Modelo + Airflow)
 ```
 
 ### Verificación End-to-End de Fase 1

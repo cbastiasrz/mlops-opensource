@@ -144,7 +144,7 @@ class TestPhase1DockerfilesAndScripts(unittest.TestCase):
             "POSTGRES_DB",
             "POSTGRES_PORT",
             "MLFLOW_DB",
-            "PREFECT_DB",
+            "AIRFLOW_DB",
             "MINIO_ROOT_USER",
             "MINIO_ROOT_PASSWORD",
             "MINIO_API_PORT",
