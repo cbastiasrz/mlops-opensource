@@ -9,8 +9,9 @@ usage() {
     cat <<'EOF'
 Usage: infra/scripts/restore.sh --backup-dir <path> [MODE OPTIONS]
 
-Verify and restore PostgreSQL databases and MinIO object storage buckets
-from a backup created by infra/scripts/backup.sh.
+Verify and restore PostgreSQL databases (MLflow and Airflow) and MinIO object
+storage buckets (mlflow-artifacts, dvc-storage, inference-logs) from a backup
+created by infra/scripts/backup.sh.
 
 Required:
   --backup-dir <path>      Path to the backup directory containing manifest.sha256.
@@ -18,12 +19,14 @@ Required:
 Modes (choose --verify-drill OR one/both of the restore modes):
   --verify-drill           Safe, non-destructive restore drill:
                            1. Verifies manifest.sha256 checksums.
-                           2. Restores MLflow dump into temporary DB 'mlflow_db_restore_drill'
-                              (automatically dropped via trap on exit).
-                           3. Compares row counts (experiments, runs, registered_models,
-                              model_versions) against the live MLflow database.
-                           4. Compares backed-up MinIO objects (including MLmodel and DVC
-                              objects) against the live MinIO buckets.
+                           2. Restores MLflow and Airflow dumps into temporary DBs
+                              ('mlflow_db_restore_drill' and 'airflow_db_restore_drill',
+                              both automatically dropped via trap on exit).
+                           3. Compares row counts on MLflow tables (experiments, runs,
+                              registered_models, model_versions) and stable Airflow tables
+                              (dag, slot_pool, alembic_version) against live DBs.
+                           4. Compares backed-up MinIO objects (MLmodel, DVC, Parquet)
+                              against all 3 live MinIO buckets.
 
   --target-db <db_name>    Restore a SQL dump into the specified PostgreSQL database.
   --dump-file <file>       Path to the .sql or .sql.gz dump file (required with --target-db;
@@ -147,9 +150,10 @@ set +a
 
 POSTGRES_ADMIN_DB="${POSTGRES_DB:-postgres}"
 MLFLOW_DB="${MLFLOW_DB:-mlflow_db}"
-PREFECT_DB="${PREFECT_DB:-prefect_db}"
+AIRFLOW_DB="${AIRFLOW_DB:-airflow_db}"
 MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET:-mlflow-artifacts}"
 MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET:-dvc-storage}"
+MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET:-inference-logs}"
 
 COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
 
@@ -268,6 +272,27 @@ restore_sql_dump_to_db() {
     fi
 }
 
+compare_db_tables() {
+    local live_db="$1"
+    local drill_db="$2"
+    shift 2
+    local tables=("$@")
+
+    echo "[restore] Comparing table row counts between live '${live_db}' and restored '${drill_db}'..."
+    for tbl in "${tables[@]}"; do
+        local live_count
+        local restored_count
+        live_count="$("${COMPOSE[@]}" exec -T postgres psql -tA -v ON_ERROR_STOP=1 -U "${POSTGRES_USER}" -d "${live_db}" -c "SELECT COUNT(*) FROM ${tbl};" | tr -d '[:space:]')"
+        restored_count="$("${COMPOSE[@]}" exec -T postgres psql -tA -v ON_ERROR_STOP=1 -U "${POSTGRES_USER}" -d "${drill_db}" -c "SELECT COUNT(*) FROM ${tbl};" | tr -d '[:space:]')"
+
+        if [[ -z "${live_count}" || -z "${restored_count}" || "${live_count}" != "${restored_count}" ]]; then
+            echo "[restore] ERROR: Row count mismatch for '${live_db}.${tbl}': live=${live_count}, restored=${restored_count}." >&2
+            exit 1
+        fi
+        echo "[restore]   ${live_db}.${tbl}: live=${live_count}, restored=${restored_count} (OK)"
+    done
+}
+
 run_verify_drill() {
     ensure_service_running "postgres"
     ensure_service_running "minio"
@@ -275,57 +300,52 @@ run_verify_drill() {
     verify_manifest
 
     local mlflow_dump="${BACKUP_PATH}/postgres/${MLFLOW_DB}.sql.gz"
-    local prefect_dump="${BACKUP_PATH}/postgres/${PREFECT_DB}.sql.gz"
+    local airflow_dump="${BACKUP_PATH}/postgres/${AIRFLOW_DB}.sql.gz"
 
     if [[ ! -f "${mlflow_dump}" ]]; then
         echo "[restore] ERROR: Missing MLflow dump: ${mlflow_dump}" >&2
         exit 1
     fi
-    if [[ ! -f "${prefect_dump}" ]]; then
-        echo "[restore] ERROR: Missing Prefect dump: ${prefect_dump}" >&2
+    if [[ ! -f "${airflow_dump}" ]]; then
+        echo "[restore] ERROR: Missing Airflow dump: ${airflow_dump}" >&2
         exit 1
     fi
-    gzip -t "${prefect_dump}"
+    gzip -t "${mlflow_dump}"
+    gzip -t "${airflow_dump}"
 
-    DRILL_DB="mlflow_db_restore_drill"
-    cleanup_drill_db() {
-        echo "[restore] Cleaning up temporary drill database '${DRILL_DB}'..."
+    MLFLOW_DRILL_DB="mlflow_db_restore_drill"
+    AIRFLOW_DRILL_DB="airflow_db_restore_drill"
+    cleanup_drill_dbs() {
+        for tmp_db in "${MLFLOW_DRILL_DB}" "${AIRFLOW_DRILL_DB}"; do
+            echo "[restore] Cleaning up temporary drill database '${tmp_db}'..."
+            "${COMPOSE[@]}" exec -T postgres psql \
+                -v ON_ERROR_STOP=1 \
+                -U "${POSTGRES_USER}" \
+                -d "${POSTGRES_ADMIN_DB}" \
+                -c "DROP DATABASE IF EXISTS ${tmp_db} WITH (FORCE);" >/dev/null 2>&1 || true
+        done
+    }
+    trap cleanup_drill_dbs EXIT
+
+    for tmp_db in "${MLFLOW_DRILL_DB}" "${AIRFLOW_DRILL_DB}"; do
+        echo "[restore] Creating temporary drill database '${tmp_db}'..."
         "${COMPOSE[@]}" exec -T postgres psql \
             -v ON_ERROR_STOP=1 \
             -U "${POSTGRES_USER}" \
             -d "${POSTGRES_ADMIN_DB}" \
-            -c "DROP DATABASE IF EXISTS ${DRILL_DB} WITH (FORCE);" >/dev/null 2>&1 || true
-    }
-    trap cleanup_drill_db EXIT
-
-    echo "[restore] Creating temporary drill database '${DRILL_DB}'..."
-    "${COMPOSE[@]}" exec -T postgres psql \
-        -v ON_ERROR_STOP=1 \
-        -U "${POSTGRES_USER}" \
-        -d "${POSTGRES_ADMIN_DB}" \
-        -c "DROP DATABASE IF EXISTS ${DRILL_DB} WITH (FORCE);" >/dev/null
-    "${COMPOSE[@]}" exec -T postgres psql \
-        -v ON_ERROR_STOP=1 \
-        -U "${POSTGRES_USER}" \
-        -d "${POSTGRES_ADMIN_DB}" \
-        -c "CREATE DATABASE ${DRILL_DB};" >/dev/null
-
-    restore_sql_dump_to_db "${DRILL_DB}" "${mlflow_dump}"
-
-    echo "[restore] Comparing MLflow table row counts between live '${MLFLOW_DB}' and restored '${DRILL_DB}'..."
-    local tables=(experiments runs registered_models model_versions)
-    for tbl in "${tables[@]}"; do
-        local live_count
-        local restored_count
-        live_count="$("${COMPOSE[@]}" exec -T postgres psql -tA -v ON_ERROR_STOP=1 -U "${POSTGRES_USER}" -d "${MLFLOW_DB}" -c "SELECT COUNT(*) FROM ${tbl};" | tr -d '[:space:]')"
-        restored_count="$("${COMPOSE[@]}" exec -T postgres psql -tA -v ON_ERROR_STOP=1 -U "${POSTGRES_USER}" -d "${DRILL_DB}" -c "SELECT COUNT(*) FROM ${tbl};" | tr -d '[:space:]')"
-
-        if [[ -z "${live_count}" || -z "${restored_count}" || "${live_count}" != "${restored_count}" ]]; then
-            echo "[restore] ERROR: Row count mismatch for table '${tbl}': live=${live_count}, restored=${restored_count}." >&2
-            exit 1
-        fi
-        echo "[restore]   ${tbl}: live=${live_count}, restored=${restored_count} (OK)"
+            -c "DROP DATABASE IF EXISTS ${tmp_db} WITH (FORCE);" >/dev/null
+        "${COMPOSE[@]}" exec -T postgres psql \
+            -v ON_ERROR_STOP=1 \
+            -U "${POSTGRES_USER}" \
+            -d "${POSTGRES_ADMIN_DB}" \
+            -c "CREATE DATABASE ${tmp_db};" >/dev/null
     done
+
+    restore_sql_dump_to_db "${MLFLOW_DRILL_DB}" "${mlflow_dump}"
+    compare_db_tables "${MLFLOW_DB}" "${MLFLOW_DRILL_DB}" experiments runs registered_models model_versions
+
+    restore_sql_dump_to_db "${AIRFLOW_DRILL_DB}" "${airflow_dump}"
+    compare_db_tables "${AIRFLOW_DB}" "${AIRFLOW_DRILL_DB}" dag slot_pool alembic_version
 
     local mc_image
     local network_name
@@ -335,6 +355,8 @@ run_verify_drill() {
     echo "[restore] Verifying backed-up MinIO objects against live buckets using pinned image '${mc_image}'..."
     local mlflow_live_json
     local dvc_live_json
+    local audit_live_json
+
     mlflow_live_json="$(docker run --rm --entrypoint /bin/sh --network "${network_name}" \
         -e HOME=/tmp \
         -e MINIO_ROOT_USER="${MINIO_ROOT_USER}" \
@@ -351,11 +373,21 @@ run_verify_drill() {
         "${mc_image}" \
         -ec 'mc alias set verify http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive --json "verify/${MINIO_DVC_BUCKET}"')"
 
+    audit_live_json="$(docker run --rm --entrypoint /bin/sh --network "${network_name}" \
+        -e HOME=/tmp \
+        -e MINIO_ROOT_USER="${MINIO_ROOT_USER}" \
+        -e MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD}" \
+        -e MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET}" \
+        "${mc_image}" \
+        -ec 'mc alias set verify http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive --json "verify/${MINIO_AUDIT_BUCKET}"')"
+
     BACKUP_PATH="${BACKUP_PATH}" \
     MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET}" \
     MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET}" \
+    MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET}" \
     MLFLOW_LIVE_JSON="${mlflow_live_json}" \
     DVC_LIVE_JSON="${dvc_live_json}" \
+    AUDIT_LIVE_JSON="${audit_live_json}" \
     python3 - <<'PY'
 import json
 import os
@@ -432,6 +464,7 @@ def compare_bucket(bucket_name: str, live_raw: str, require_substring: str) -> N
 
 compare_bucket(os.environ["MINIO_MLFLOW_BUCKET"], os.environ["MLFLOW_LIVE_JSON"], "MLmodel")
 compare_bucket(os.environ["MINIO_DVC_BUCKET"], os.environ["DVC_LIVE_JSON"], "files/md5/")
+compare_bucket(os.environ["MINIO_AUDIT_BUCKET"], os.environ["AUDIT_LIVE_JSON"], ".parquet")
 PY
 
     echo "[restore] SUCCESS: Non-destructive restore verification drill passed."
@@ -472,7 +505,8 @@ run_minio_restore() {
 
     local mlflow_dir="${BACKUP_PATH}/minio/${MINIO_MLFLOW_BUCKET}"
     local dvc_dir="${BACKUP_PATH}/minio/${MINIO_DVC_BUCKET}"
-    if [[ ! -d "${mlflow_dir}" || ! -d "${dvc_dir}" ]]; then
+    local audit_dir="${BACKUP_PATH}/minio/${MINIO_AUDIT_BUCKET}"
+    if [[ ! -d "${mlflow_dir}" || ! -d "${dvc_dir}" || ! -d "${audit_dir}" ]]; then
         echo "[restore] ERROR: Missing backed-up MinIO directories under '${BACKUP_PATH}/minio/'." >&2
         exit 1
     fi
@@ -486,7 +520,7 @@ run_minio_restore() {
     host_uid="$(id -u)"
     host_gid="$(id -g)"
 
-    echo "[restore] Restoring MinIO buckets ('${MINIO_MLFLOW_BUCKET}', '${MINIO_DVC_BUCKET}') using pinned image '${mc_image}'..."
+    echo "[restore] Restoring MinIO buckets ('${MINIO_MLFLOW_BUCKET}', '${MINIO_DVC_BUCKET}', '${MINIO_AUDIT_BUCKET}') using pinned image '${mc_image}'..."
     docker run --rm \
         --user "${host_uid}:${host_gid}" \
         --entrypoint /bin/sh \
@@ -497,16 +531,19 @@ run_minio_restore() {
         -e MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD}" \
         -e MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET}" \
         -e MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET}" \
+        -e MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET}" \
         "${mc_image}" \
         -ec '
             mc alias set restore-dst http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
             mc mb --ignore-existing "restore-dst/${MINIO_MLFLOW_BUCKET}" >/dev/null
             mc mb --ignore-existing "restore-dst/${MINIO_DVC_BUCKET}" >/dev/null
+            mc mb --ignore-existing "restore-dst/${MINIO_AUDIT_BUCKET}" >/dev/null
             mc mirror --overwrite "/backup/minio/${MINIO_MLFLOW_BUCKET}" "restore-dst/${MINIO_MLFLOW_BUCKET}"
             mc mirror --overwrite "/backup/minio/${MINIO_DVC_BUCKET}" "restore-dst/${MINIO_DVC_BUCKET}"
+            mc mirror --overwrite "/backup/minio/${MINIO_AUDIT_BUCKET}" "restore-dst/${MINIO_AUDIT_BUCKET}"
         '
 
-    echo "[restore] SUCCESS: Restored MinIO buckets '${MINIO_MLFLOW_BUCKET}' and '${MINIO_DVC_BUCKET}'."
+    echo "[restore] SUCCESS: Restored MinIO buckets '${MINIO_MLFLOW_BUCKET}', '${MINIO_DVC_BUCKET}', and '${MINIO_AUDIT_BUCKET}'."
 }
 
 if [[ "${VERIFY_DRILL}" == "true" ]]; then

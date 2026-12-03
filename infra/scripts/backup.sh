@@ -9,9 +9,9 @@ usage() {
     cat <<'EOF'
 Usage: infra/scripts/backup.sh [OPTIONS]
 
-Create a consistent backup of PostgreSQL databases (MLflow and Prefect) and
-MinIO object storage buckets (mlflow-artifacts and dvc-storage) with a
-SHA-256 manifest.
+Create a consistent backup of PostgreSQL databases (MLflow and Airflow) and
+MinIO object storage buckets (mlflow-artifacts, dvc-storage, and inference-logs)
+with a SHA-256 manifest.
 
 Options:
   --output-dir <dir>   Write backup directly into <dir> instead of
@@ -71,9 +71,10 @@ set +a
 : "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set in infra/.env}"
 
 MLFLOW_DB="${MLFLOW_DB:-mlflow_db}"
-PREFECT_DB="${PREFECT_DB:-prefect_db}"
+AIRFLOW_DB="${AIRFLOW_DB:-airflow_db}"
 MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET:-mlflow-artifacts}"
 MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET:-dvc-storage}"
+MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET:-inference-logs}"
 
 COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
 
@@ -96,7 +97,8 @@ fi
 mkdir -p \
     "${BACKUP_PATH}/postgres" \
     "${BACKUP_PATH}/minio/${MINIO_MLFLOW_BUCKET}" \
-    "${BACKUP_PATH}/minio/${MINIO_DVC_BUCKET}"
+    "${BACKUP_PATH}/minio/${MINIO_DVC_BUCKET}" \
+    "${BACKUP_PATH}/minio/${MINIO_AUDIT_BUCKET}"
 
 BACKUP_PATH="$(cd -- "${BACKUP_PATH}" && pwd)"
 
@@ -190,14 +192,14 @@ ensure_service_running "minio"
 echo "[backup] Starting backup into: ${BACKUP_PATH}"
 
 dump_postgres_db "${MLFLOW_DB}"
-dump_postgres_db "${PREFECT_DB}"
+dump_postgres_db "${AIRFLOW_DB}"
 
 MC_IMAGE="$(resolve_mc_image)"
 NETWORK_NAME="$(resolve_network_name)"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 
-echo "[backup] Mirroring MinIO buckets ('${MINIO_MLFLOW_BUCKET}', '${MINIO_DVC_BUCKET}') using pinned image '${MC_IMAGE}'..."
+echo "[backup] Mirroring MinIO buckets ('${MINIO_MLFLOW_BUCKET}', '${MINIO_DVC_BUCKET}', '${MINIO_AUDIT_BUCKET}') using pinned image '${MC_IMAGE}'..."
 docker run --rm \
     --user "${HOST_UID}:${HOST_GID}" \
     --entrypoint /bin/sh \
@@ -208,11 +210,13 @@ docker run --rm \
     -e MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD}" \
     -e MINIO_MLFLOW_BUCKET="${MINIO_MLFLOW_BUCKET}" \
     -e MINIO_DVC_BUCKET="${MINIO_DVC_BUCKET}" \
+    -e MINIO_AUDIT_BUCKET="${MINIO_AUDIT_BUCKET}" \
     "${MC_IMAGE}" \
     -ec '
         mc alias set backup-src http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
         mc mirror --overwrite "backup-src/${MINIO_MLFLOW_BUCKET}" "/backup/minio/${MINIO_MLFLOW_BUCKET}"
         mc mirror --overwrite "backup-src/${MINIO_DVC_BUCKET}" "/backup/minio/${MINIO_DVC_BUCKET}"
+        mc mirror --overwrite "backup-src/${MINIO_AUDIT_BUCKET}" "/backup/minio/${MINIO_AUDIT_BUCKET}"
     '
 
 echo "[backup] Generating SHA-256 manifest (${BACKUP_PATH}/manifest.sha256)..."
@@ -227,13 +231,14 @@ echo "[backup] Generating SHA-256 manifest (${BACKUP_PATH}/manifest.sha256)..."
 FILE_COUNT="$(wc -l < "${BACKUP_PATH}/manifest.sha256" | tr -d '[:space:]')"
 TOTAL_SIZE="$(du -sh "${BACKUP_PATH}" | awk '{print $1}')"
 MLFLOW_DUMP_SIZE="$(du -h "${BACKUP_PATH}/postgres/${MLFLOW_DB}.sql.gz" | awk '{print $1}')"
-PREFECT_DUMP_SIZE="$(du -h "${BACKUP_PATH}/postgres/${PREFECT_DB}.sql.gz" | awk '{print $1}')"
+AIRFLOW_DUMP_SIZE="$(du -h "${BACKUP_PATH}/postgres/${AIRFLOW_DB}.sql.gz" | awk '{print $1}')"
 MLFLOW_OBJ_COUNT="$(find "${BACKUP_PATH}/minio/${MINIO_MLFLOW_BUCKET}" -type f | wc -l | tr -d '[:space:]')"
 DVC_OBJ_COUNT="$(find "${BACKUP_PATH}/minio/${MINIO_DVC_BUCKET}" -type f | wc -l | tr -d '[:space:]')"
+AUDIT_OBJ_COUNT="$(find "${BACKUP_PATH}/minio/${MINIO_AUDIT_BUCKET}" -type f | wc -l | tr -d '[:space:]')"
 
 echo "[backup] SUCCESS: Backup completed."
 echo "[backup]   Backup directory : ${BACKUP_PATH}"
 echo "[backup]   Total size       : ${TOTAL_SIZE}"
 echo "[backup]   Manifest entries : ${FILE_COUNT} (${BACKUP_PATH}/manifest.sha256)"
-echo "[backup]   PostgreSQL dumps : ${MLFLOW_DB} (${MLFLOW_DUMP_SIZE}), ${PREFECT_DB} (${PREFECT_DUMP_SIZE})"
-echo "[backup]   MinIO objects    : ${MINIO_MLFLOW_BUCKET}=${MLFLOW_OBJ_COUNT}, ${MINIO_DVC_BUCKET}=${DVC_OBJ_COUNT}"
+echo "[backup]   PostgreSQL dumps : ${MLFLOW_DB} (${MLFLOW_DUMP_SIZE}), ${AIRFLOW_DB} (${AIRFLOW_DUMP_SIZE})"
+echo "[backup]   MinIO objects    : ${MINIO_MLFLOW_BUCKET}=${MLFLOW_OBJ_COUNT}, ${MINIO_DVC_BUCKET}=${DVC_OBJ_COUNT}, ${MINIO_AUDIT_BUCKET}=${AUDIT_OBJ_COUNT}"
