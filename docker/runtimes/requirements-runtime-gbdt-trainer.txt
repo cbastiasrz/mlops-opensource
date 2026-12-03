@@ -1,0 +1,4 @@
+dvc==3.67.1
+dvc-s3==3.3.0
+scikit-learn==1.6.1
+cloudpickle==3.1.1

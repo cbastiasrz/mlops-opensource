@@ -20,6 +20,8 @@ from src.data.prepare import (
     DEFAULT_TARGET_COLUMN,
     extract_dataset_traceability,
 )
+from src.models.evaluate import evaluate_and_promote
+from src.models.training_utils import ensure_training_splits
 
 DEFAULT_EXPERIMENT_NAME = "phase2-breast-cancer-pipeline"
 DEFAULT_TRACKING_URI = "http://mlflow:5000"
@@ -27,6 +29,9 @@ DEFAULT_MODEL_NAME = "breast-cancer-classifier"
 
 
 def get_git_commit(repo_root: Path | str | None = None) -> str:
+    env_commit = os.getenv("GIT_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
     cwd = str(repo_root) if repo_root is not None else None
     try:
         proc = subprocess.run(
@@ -195,6 +200,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--test-path", default=str(DEFAULT_PROCESSED_DIR / "test.csv")
     )
     parser.add_argument("--raw-path", default=str(DEFAULT_RAW_PATH))
+    parser.add_argument("--processed-dir", default=str(DEFAULT_PROCESSED_DIR))
     parser.add_argument("--target-column", default=DEFAULT_TARGET_COLUMN)
     parser.add_argument(
         "--tracking-uri",
@@ -205,14 +211,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--n-estimators", type=int, default=100)
     parser.add_argument("--max-depth", type=int, default=5)
     parser.add_argument("--random-state", type=int, default=42)
+    parser.add_argument("--pull-dvc", action="store_true")
+    parser.add_argument("--prepare-data", action="store_true")
+    parser.add_argument("--promote", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    train_path: Path | str = args.train_path
+    test_path: Path | str = args.test_path
+    if args.pull_dvc or args.prepare_data:
+        train_path, test_path = ensure_training_splits(
+            raw_path=args.raw_path,
+            processed_dir=args.processed_dir,
+            target_column=args.target_column,
+            pull_dvc=args.pull_dvc,
+            prepare_data=args.prepare_data,
+        )
     result = train_model(
-        train_path=args.train_path,
-        test_path=args.test_path,
+        train_path=train_path,
+        test_path=test_path,
         raw_path=args.raw_path,
         target_column=args.target_column,
         tracking_uri=args.tracking_uri,
@@ -227,6 +246,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"MODEL_VERSION={result['model_version']}")
     for metric_name, metric_value in result["metrics"].items():
         print(f"METRIC_{metric_name}={metric_value:.4f}")
+    if args.promote and result["model_version"] is not None:
+        promotion = evaluate_and_promote(
+            model_name=result["registered_model_name"],
+            model_version=result["model_version"],
+            candidate_metrics=result["metrics"],
+            tracking_uri=result["tracking_uri"],
+        )
+        print(f"PROMOTION_DECISION={promotion['promotion_decision']}")
+        print(f"PROMOTED_TO_CHAMPION={promotion['promoted_to_champion']}")
     return 0
 
 
