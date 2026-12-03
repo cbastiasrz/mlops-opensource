@@ -111,7 +111,7 @@ Sigue esta secuencia al recuperar la plataforma en un servidor nuevo o tras una 
 1. **Aprovisionar configuración de entorno**:
    Restaura `infra/.env` desde tu gestor de secretos (nunca desde Git) o inicialízalo con `make env-init` y las credenciales objetivo.
 
-2. **Levantar únicamente los servicios de almacenamiento base** (evita iniciar `mlflow`, `prefect-server`, `prefect-worker` y `serving` antes de restaurar los datos):
+2. **Levantar únicamente los servicios de almacenamiento base** (evita iniciar `mlflow`, `airflow-*`, `gateway` y `runtime-*` antes de restaurar los datos):
    ```bash
    docker compose --env-file infra/.env -f infra/docker-compose.yml up -d postgres minio minio-init
    ```
@@ -126,7 +126,7 @@ Sigue esta secuencia al recuperar la plataforma en un servidor nuevo o tras una 
    docker compose --env-file infra/.env -f infra/docker-compose.yml exec -T postgres \
      psql -U "${POSTGRES_USER}" -d postgres \
      -c "DROP DATABASE IF EXISTS mlflow_db WITH (FORCE); CREATE DATABASE mlflow_db;" \
-     -c "DROP DATABASE IF EXISTS prefect_db WITH (FORCE); CREATE DATABASE prefect_db;"
+     -c "DROP DATABASE IF EXISTS airflow_db WITH (FORCE); CREATE DATABASE airflow_db;"
    ```
 
 5. **Restaurar las bases PostgreSQL y los buckets de MinIO**:
@@ -139,8 +139,8 @@ Sigue esta secuencia al recuperar la plataforma en un servidor nuevo o tras una 
 
    ./infra/scripts/restore.sh \
      --backup-dir backups/<YYYYMMDD_HHMMSS> \
-     --target-db prefect_db \
-     --dump-file postgres/prefect_db.sql.gz
+     --target-db airflow_db \
+     --dump-file postgres/airflow_db.sql.gz
    ```
 
 6. **Levantar el stack completo y verificar salud**:

@@ -19,7 +19,7 @@ La Fase 1 levanta el núcleo mínimo operativo para experimentar, registrar mét
 
 ### Arquitectura de Componentes
 
-- **PostgreSQL**: Almacena metadatos de MLflow (`mlflow_db`) y la base para Prefect (`prefect_db`) en el volumen persistente `pg_data`.
+- **PostgreSQL**: Almacena metadatos de MLflow (`mlflow_db`) y Apache Airflow (`airflow_db`) en el volumen persistente `pg_data`.
 - **MinIO**: Almacenamiento de objetos compatible con S3 en el volumen persistente `minio_data`. El servicio `minio-init` crea el bucket `mlflow-artifacts` y un usuario de servicio con política de mínimos privilegios (`infra/scripts/mlflow-s3-policy.json`).
 - **MLflow Tracking Server (`--serve-artifacts`)**: Centraliza el registro de experimentos contra PostgreSQL y actúa como proxy de artefactos hacia MinIO.
 - **JupyterLab**: Entorno interactivo de experimentación conectado únicamente a `mlops-net` con `MLFLOW_TRACKING_URI=http://mlflow:5000`, sin acceso ni credenciales directas de MinIO/AWS.
@@ -184,6 +184,33 @@ El script `infra/scripts/verify-phase3.sh` (ejecutado vía `make verify-phase3`)
 
 ---
 
+## Fase 5: Plataforma Multi-Modelo HTTP Directo y Apache Airflow 2.10.5
+
+La Fase 5 evoluciona la plataforma a una arquitectura **100% open source (licencias OSI, cero Redis)** para servir múltiples modelos con dependencias heterogéneas detrás de un único Gateway HTTP, con orquestación portable en **Apache Airflow 2.10.5**, auditoría Parquet desacoplada y monitoreo multi-modelo vía **Prometheus Pushgateway**.
+
+### Arquitectura de Componentes
+
+- **Catálogo Declarativo (`models/catalog.yaml` + `src/common/`)**: define 4 modelos piloto en 3 Golden Runtimes CPU (`breast-cancer-classifier` y `breast-cancer-logreg` en `runtime-ml-sklearn`, `breast-cancer-xgb` en `runtime-ml-gbdt`, `breast-cancer-mlp-onnx` en `runtime-dl-onnx`), sus esquemas, límites y umbrales de drift.
+- **FastAPI Multi-Model Gateway (`src/gateway/`, `:8000`)**: cero dependencias ML/DL y cero credenciales S3/DB. Expone `POST /v1/models/{model_name}/predict`, `/predict/batch`, **`POST /v1/predict/multi`** (fan-out paralelo con soporte de fallo parcial `200`/`207`), `GET /v1/models`, `POST /v1/models/{model_name}/reload`, `/health`, `/health/live` y `/metrics`.
+- **Golden Runtimes (`docker/runtimes/` + `src/runtime/`, `:8001` interno)**: separan explícitamente el target liviano `worker` (serving) del target `trainer` (entrenamiento + DVC + exportación ONNX). Implementan caché LRU de 2 niveles (L1 RAM/VRAM + L2 disco atómico) con patrón *singleflight* (lock por modelo) y carga nativa (`onnxruntime.InferenceSession` sin requerir el paquete `onnx` en `worker`).
+- **Audit Collector Parquet (`src/audit_collector/`, `:8090` interno)**: recibe eventos asíncronos no bloqueantes y escribe Parquet particionado (`model_name=<nombre>/dt=YYYY-MM-DD/*.parquet`, esquema estable `features_json`) en `s3://inference-logs` con política IAM de mínimos privilegios (`infra/scripts/audit-s3-policy.json`).
+- **Apache Airflow 2.10.5 (`docker/airflow.Dockerfile` + `airflow/dags/`)**: reemplaza limpiamente a Prefect. Sin librerías ML/DL instaladas; orquesta contenedores aislados de forma portable entre Docker Compose (`DockerOperator` vía `docker-proxy`, `mount_tmp_dir=False`, credenciales por Jinja templates `{{ conn.* }}`) y Kubernetes (`KubernetesPodOperator`, `random_name_suffix=True`, `Secret`) según `AIRFLOW_EXECUTION_BACKEND`.
+- **Drift Multi-Modelo + Pushgateway (`monitoring-evidently` + `prom/pushgateway:v1.11.0`)**: ejecuta Evidently aislado vía Dynamic Task Mapping (`dag_drift_monitoring`), registra reportes en MLflow y empuja métricas por `grouping_key={"model_name", "runtime_group"}` hacia Pushgateway → Prometheus (`honor_labels: true`) → Grafana (`$runtime_group`, `$model_name`).
+- **Backup/Restore Dual, Kubernetes Multi-Modelo y CI/CD de 10 Imágenes CPU**:
+  - `backup.sh` y `restore.sh --verify-drill` validan paridad real sobre `mlflow_db`, tablas estables de `airflow_db` (`dag`, `slot_pool`, `alembic_version`) y los 3 buckets MinIO (`mlflow-artifacts`, `dvc-storage`, `inference-logs`).
+  - Manifiestos Kubernetes endurecidos en `infra/k8s/multimodel/` y soporte GPU en `infra/docker-compose.gpu.yml`.
+  - `.github/workflows/ci-cd.yml` ejecuta `ruff`, pruebas unitarias e integración y construye/verifica/publica las **10 imágenes CPU** con tags inmutables (sin `:latest`).
+
+### Verificación End-to-End de Fase 5
+
+```bash
+make verify-phase5
+```
+
+Valida automáticamente el stack completo, entrenamiento de los 4 modelos piloto vía Airflow, tráfico multi-modelo (`/v1/predict/multi`), evicción LRU en vivo en `runtime-sklearn`, escritura Parquet en `inference-logs`, drift multi-modelo vía Pushgateway/Prometheus/Grafana, `backup.sh` + `restore.sh --verify-drill` y persistencia tras reinicio.
+
+---
+
 ## Fase 4: Observabilidad, Detección de Drift y Escalamiento
 
 La Fase 4 cierra el ciclo MLOps añadiendo monitoreo operativo y de infraestructura (**Prometheus + Grafana + cAdvisor + Node Exporter**), registro asíncrono no bloqueante de predicciones, detección programada de data drift con **Evidently AI** y alertas, respaldos verificables con simulacro real de restauración y manifiestos listos para escalar a **GPU / K3s**.
@@ -222,3 +249,30 @@ El script `infra/scripts/verify-phase4.sh` (ejecutado vía `make verify-phase4`)
 6. Verificación de la programación y ejecución del flujo Prefect de Evidently AI, confirmando detección de drift, generación de reportes HTML/JSON + alerta, `mlops_data_drift_detected == 1` y activación de la regla `SignificantDataDriftDetected` en Prometheus.
 7. Ejecución real de `backup.sh` y simulacro de restauración `restore.sh --verify-drill` contra PostgreSQL y MinIO.
 8. Persistencia completa tras `docker compose down` (sin `-v`) y `docker compose up -d`.
+
+---
+
+## Fase 5: Plataforma Multi-Modelo HTTP Directo y Apache Airflow 2.10.5
+
+La Fase 5 evoluciona la plataforma a una arquitectura **100% open source (licencias OSI, cero Redis)** para servir múltiples modelos con dependencias heterogéneas detrás de un único Gateway HTTP, con orquestación portable en **Apache Airflow 2.10.5**, auditoría Parquet desacoplada y monitoreo multi-modelo vía **Prometheus Pushgateway**.
+
+### Arquitectura de Componentes
+
+- **Catálogo Declarativo (`models/catalog.yaml` + `src/common/`)**: define 4 modelos piloto en 3 Golden Runtimes CPU (`breast-cancer-classifier` y `breast-cancer-logreg` en `runtime-ml-sklearn`, `breast-cancer-xgb` en `runtime-ml-gbdt`, `breast-cancer-mlp-onnx` en `runtime-dl-onnx`), sus esquemas, límites y umbrales de drift.
+- **FastAPI Multi-Model Gateway (`src/gateway/`, `:8000`)**: cero dependencias ML/DL y cero credenciales S3/DB. Expone `POST /v1/models/{model_name}/predict`, `/predict/batch`, **`POST /v1/predict/multi`** (fan-out paralelo con soporte de fallo parcial `200`/`207`), `GET /v1/models`, `POST /v1/models/{model_name}/reload`, `/health`, `/health/live` y `/metrics`.
+- **Golden Runtimes (`docker/runtimes/` + `src/runtime/`, `:8001` interno)**: separan explícitamente el target liviano `worker` (serving) del target `trainer` (entrenamiento + DVC + exportación ONNX). Implementan caché LRU de 2 niveles (L1 RAM/VRAM + L2 disco atómico) con patrón *singleflight* (lock por modelo) y carga nativa (`onnxruntime.InferenceSession` sin requerir el paquete `onnx` en `worker`).
+- **Audit Collector Parquet (`src/audit_collector/`, `:8090` interno)**: recibe eventos asíncronos no bloqueantes y escribe Parquet particionado (`model_name=<nombre>/dt=YYYY-MM-DD/*.parquet`, esquema estable `features_json`) en `s3://inference-logs` con política IAM de mínimos privilegios (`infra/scripts/audit-s3-policy.json`).
+- **Apache Airflow 2.10.5 (`docker/airflow.Dockerfile` + `airflow/dags/`)**: reemplaza limpiamente a Prefect. Sin librerías ML/DL instaladas; orquesta contenedores aislados de forma portable entre Docker Compose (`DockerOperator` vía `docker-proxy`, `mount_tmp_dir=False`, credenciales por Jinja templates `{{ conn.* }}`) y Kubernetes (`KubernetesPodOperator`, `random_name_suffix=True`, `Secret`) según `AIRFLOW_EXECUTION_BACKEND`.
+- **Drift Multi-Modelo + Pushgateway (`monitoring-evidently` + `prom/pushgateway:v1.11.0`)**: ejecuta Evidently aislado vía Dynamic Task Mapping (`dag_drift_monitoring`), registra reportes en MLflow y empuja métricas por `grouping_key={"model_name", "runtime_group"}` hacia Pushgateway → Prometheus (`honor_labels: true`) → Grafana (`$runtime_group`, `$model_name`).
+- **Backup/Restore Dual, Kubernetes Multi-Modelo y CI/CD de 10 Imágenes CPU**:
+  - `backup.sh` y `restore.sh --verify-drill` validan paridad real sobre `mlflow_db`, tablas estables de `airflow_db` (`dag`, `slot_pool`, `alembic_version`) y los 3 buckets MinIO (`mlflow-artifacts`, `dvc-storage`, `inference-logs`).
+  - Manifiestos Kubernetes endurecidos en `infra/k8s/multimodel/` y soporte GPU en `infra/docker-compose.gpu.yml`.
+  - `.github/workflows/ci-cd.yml` ejecuta `ruff`, pruebas unitarias e integración y construye/verifica/publica las **10 imágenes CPU** con tags inmutables (sin `:latest`).
+
+### Verificación End-to-End de Fase 5
+
+```bash
+make verify-phase5
+```
+
+Valida automáticamente el stack completo, entrenamiento de los 4 modelos piloto vía Airflow, tráfico multi-modelo (`/v1/predict/multi`), evicción LRU en vivo en `runtime-sklearn`, escritura Parquet en `inference-logs`, drift multi-modelo vía Pushgateway/Prometheus/Grafana, `backup.sh` + `restore.sh --verify-drill` y persistencia tras reinicio.

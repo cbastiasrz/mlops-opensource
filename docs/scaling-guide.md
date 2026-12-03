@@ -40,7 +40,7 @@ docker compose --env-file infra/.env \
   --profile gpu exec -T runtime-torch-gpu nvidia-smi
 ```
 
-> **Nota**: en servidores con múltiples GPUs puedes seleccionar una GPU específica sobrescribiendo `NVIDIA_VISIBLE_DEVICES` (por ejemplo `NVIDIA_VISIBLE_DEVICES=0`). Al añadir dependencias CUDA/PyTorch, nunca utilices etiquetas `:latest`: fija versiones exactas compatibles con CUDA en `docker/requirements-training.txt` y `docker/training.Dockerfile`.
+> **Nota**: en servidores con múltiples GPUs puedes seleccionar una GPU específica sobrescribiendo `NVIDIA_VISIBLE_DEVICES` (por ejemplo `NVIDIA_VISIBLE_DEVICES=0`). Al añadir dependencias CUDA/PyTorch, nunca utilices etiquetas `:latest`: fija versiones exactas compatibles con CUDA en `docker/runtimes/requirements-runtime-torch-gpu.txt` y `docker/runtimes/runtime-dl-torch-gpu.Dockerfile`.
 
 ---
 
@@ -59,7 +59,8 @@ La capa de inferencia FastAPI (`mlops-serving`) es *stateless* y carga su modelo
 ### Requisitos Previos en K3s
 
 - Clúster K3s instalado (incluye `metrics-server` por defecto, necesario para HPA).
-- MLflow accesible desde el clúster en `http://mlflow.mlops.svc.cluster.local:5000` (ajusta `MLFLOW_TRACKING_URI` en `serving-deployment.yaml` o vía Kustomize/Helm si lo despliegas en otro namespace).
+- MLflow accesible desde el clúster en `http://mlflow.mlops.svc.cluster.local:5000` (ajusta `MLFLOW_TRACKING_URI` en `infra/k8s/multimodel/runtime-*-deployment.yaml` o vía Kustomize/Helm si lo despliegas en otro namespace).
+- Crea el Kubernetes `Secret` `mlops-audit-s3-secret` con `AUDIT_S3_ACCESS_KEY` y `AUDIT_S3_SECRET_KEY` para `audit-collector` (y `mlops-dvc-s3-secret` para `KubernetesPodOperator` en Airflow).
 - Si el repositorio de imágenes en GHCR es privado, crea un `imagePullSecret` usando un PAT de solo lectura (`read:packages`) y nunca incrustes credenciales en los manifiestos:
   ```bash
   kubectl -n mlops create secret docker-registry ghcr-pull-secret \
@@ -82,17 +83,17 @@ kubectl -n mlops apply -f infra/k8s/multimodel/
 Despliega siempre etiquetas inmutables (versión semántica o hash SHA de commit) generadas por `.github/workflows/ci-cd.yml`, nunca `:latest`:
 
 ```bash
-kubectl -n mlops set image deployment/mlops-serving \
-  serving=ghcr.io/cbastiasrz/mlops-serving:<semver-o-sha>
-kubectl -n mlops rollout status deployment/mlops-serving
+kubectl -n mlops set image deployment/mlops-gateway \
+  gateway=ghcr.io/cbastiasrz/mlops-gateway:<semver-o-sha>
+kubectl -n mlops rollout status deployment/mlops-gateway
 ```
 
 ### Comandos de Verificación
 
 ```bash
-kubectl -n mlops get deploy,svc,hpa,pods -l app.kubernetes.io/name=mlops-serving
-kubectl -n mlops describe hpa mlops-serving
-kubectl -n mlops port-forward svc/mlops-serving 8080:80
+kubectl -n mlops get deploy,svc,hpa,pods -l app.kubernetes.io/part-of=mlops-platform
+kubectl -n mlops describe hpa mlops-gateway-hpa
+kubectl -n mlops port-forward svc/gateway 8080:8000
 # En otra terminal:
 curl -fsS http://127.0.0.1:8080/health
 ```
