@@ -1,0 +1,127 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runtime-onnx
+  labels:
+    app.kubernetes.io/name: runtime-onnx
+    app.kubernetes.io/component: inference-runtime
+    app.kubernetes.io/part-of: mlops-platform
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: runtime-onnx
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: runtime-onnx
+        app.kubernetes.io/component: inference-runtime
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8001"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runtime-onnx
+          image: ghcr.io/cbastiasrz/mlops-runtime-onnx-worker:0.5.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8001
+              protocol: TCP
+          env:
+            - name: RUNTIME_GROUP
+              value: "runtime-dl-onnx"
+            - name: MLFLOW_TRACKING_URI
+              value: "http://mlflow.mlops.svc.cluster.local:5000"
+            - name: AUDIT_COLLECTOR_URL
+              value: "http://audit-collector.mlops.svc.cluster.local:8090"
+            - name: WORKER_MAX_MODELS_IN_MEMORY
+              value: "5"
+            - name: WORKER_MAX_DISK_MODELS
+              value: "10"
+            - name: ALIAS_REFRESH_TTL_SECONDS
+              value: "30"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /var/lib/mlops/model_cache
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+      volumes:
+        - name: model-cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: runtime-onnx
+  labels:
+    app.kubernetes.io/name: runtime-onnx
+    app.kubernetes.io/part-of: mlops-platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: runtime-onnx
+  ports:
+    - name: http
+      port: 8001
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: runtime-onnx-hpa
+  labels:
+    app.kubernetes.io/name: runtime-onnx
+    app.kubernetes.io/part-of: mlops-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: runtime-onnx
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

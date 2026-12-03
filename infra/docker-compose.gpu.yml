@@ -2,27 +2,61 @@
 # Usage:
 #   docker compose --env-file infra/.env \
 #     -f infra/docker-compose.yml \
-#     -f infra/docker-compose.gpu.yml up -d
+#     -f infra/docker-compose.gpu.yml \
+#     --profile gpu up -d
 #
 # Prerequisites:
 #   - NVIDIA Linux driver installed on host
 #   - nvidia-container-toolkit configured as a Docker runtime
 
 services:
-  jupyter:
+  runtime-torch-gpu:
+    profiles:
+      - gpu
+    image: mlops-runtime-torch-gpu-worker:${MLOPS_IMAGE_TAG:-0.5.0}
+    build:
+      context: ..
+      dockerfile: docker/runtimes/runtime-dl-torch-gpu.Dockerfile
+      target: worker
+      network: host
+    restart: unless-stopped
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      audit-collector:
+        condition: service_healthy
     environment:
+      RUNTIME_GROUP: runtime-dl-torch-gpu
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MODEL_CATALOG_PATH: /app/models/catalog.yaml
+      AUDIT_COLLECTOR_URL: ${AUDIT_COLLECTOR_URL:-http://audit-collector:8090}
+      AUDIT_ENABLED: ${AUDIT_ENABLED:-true}
+      WORKER_MAX_MODELS_IN_MEMORY: "2"
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 25s
     deploy:
       resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
         reservations:
           devices:
             - driver: nvidia
               count: 1
               capabilities:
                 - gpu
+    networks:
+      - mlops-net
 
-  prefect-worker:
+  jupyter:
+    profiles:
+      - experimentation
     environment:
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility

@@ -45,7 +45,7 @@ jobs:
             pandas==2.2.3
 
       - name: Lint codebase with Ruff
-        run: ruff check src pipelines monitoring tests
+        run: ruff check src monitoring airflow tests
 
       - name: Run unit tests
         run: python -m unittest discover -s tests/unit -v
@@ -100,6 +100,10 @@ jobs:
             dockerfile: docker/runtimes/monitoring-evidently.Dockerfile
             target: runtime
             smoke_cmd: "python -c 'import evidently, pyarrow, boto3, prometheus_client; import monitoring.evidently.drift'"
+          - name: mlops-airflow
+            dockerfile: docker/airflow.Dockerfile
+            target: ""
+            smoke_cmd: "python -c 'import airflow; from airflow.providers.docker.operators.docker import DockerOperator; from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator' && python -m unittest /workspace/tests/unit/test_phase5_airflow_dags.py -v"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -112,11 +116,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          docker build \
-            -f "${{ matrix.dockerfile }}" \
-            --target "${{ matrix.target }}" \
-            --build-arg "GIT_COMMIT=${GITHUB_SHA}" \
-            -t "${{ matrix.name }}:ci-test" .
+          build_args=(
+            -f "${{ matrix.dockerfile }}"
+            --build-arg "GIT_COMMIT=${GITHUB_SHA}"
+            -t "${{ matrix.name }}:ci-test"
+          )
+          if [[ -n "${{ matrix.target }}" ]]; then
+            build_args+=(--target "${{ matrix.target }}")
+          fi
+          docker build "${build_args[@]}" .
 
           # Verify non-root execution
           uid="$(docker run --rm "${{ matrix.name }}:ci-test" id -u)"
@@ -126,8 +134,8 @@ jobs:
             exit 1
           fi
 
-          # Verify runtime/trainer imports
-          docker run --rm "${{ matrix.name }}:ci-test" sh -c "${{ matrix.smoke_cmd }}"
+          # Verify runtime/trainer/airflow imports & DAG tests
+          docker run --rm -v "${PWD}/tests:/workspace/tests:ro" "${{ matrix.name }}:ci-test" sh -c "${{ matrix.smoke_cmd }}"
 
           docker images "${{ matrix.name }}:ci-test" --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
 
