@@ -1,15 +1,15 @@
-# Backup & Restore Runbook
+# Guía Operativa de Respaldo y Restauración
 
-This runbook documents how to create verifiable backups, execute safe non-destructive restore drills, and perform full disaster recovery for the MLOps platform's stateful components:
+Esta guía documenta cómo generar respaldos verificables, ejecutar simulacros seguros y no destructivos de restauración y realizar una recuperación completa ante desastres para los componentes con estado (*stateful*) de la plataforma MLOps:
 
-- **PostgreSQL** (`mlflow_db` for MLflow tracking/registry metadata, `prefect_db` for Prefect orchestration history)
-- **MinIO** (`mlflow-artifacts` for serialized models/artifacts, `dvc-storage` for DVC-versioned datasets)
+- **PostgreSQL** (`mlflow_db` para metadatos de tracking y Model Registry de MLflow, `prefect_db` para el historial de orquestación de Prefect).
+- **MinIO** (`mlflow-artifacts` para modelos y artefactos serializados, `dvc-storage` para datasets versionados con DVC).
 
 ---
 
-## 1. Backup Layout & Integrity Guarantees
+## 1. Estructura del Respaldo y Garantías de Integridad
 
-Running `infra/scripts/backup.sh` creates a timestamped directory under `${BACKUP_DIR:-backups}/<YYYYMMDD_HHMMSS>` (or a custom path via `--output-dir`):
+Ejecutar `infra/scripts/backup.sh` (o `make backup`) crea un directorio con marca de tiempo en `${BACKUP_DIR:-backups}/<YYYYMMDD_HHMMSS>` (o una ruta personalizada mediante `--output-dir`):
 
 ```text
 backups/20261202_213000/
@@ -22,66 +22,70 @@ backups/20261202_213000/
     └── dvc-storage/
 ```
 
-Security and reproducibility properties:
-- Uses the exact pinned `minio-init` MinIO client (`mc`) image resolved from `infra/docker-compose.yml` (no `:latest` tags).
-- Runs the ephemeral `mc` container with the host user's `UID:GID` (no `chmod 777` and no root-owned files left behind).
-- Credentials are read strictly from `infra/.env` at runtime and never written into backup directories or committed to Git.
-- Generates `manifest.sha256` covering every backed-up SQL dump and MinIO object.
+Propiedades de seguridad y reproducibilidad:
+- Utiliza la imagen exacta fijada de cliente MinIO (`mc`) definida en el servicio `minio-init` de `infra/docker-compose.yml` (sin etiquetas `:latest`).
+- Ejecuta el contenedor efímero de `mc` con el `UID:GID` del usuario del host (sin `chmod 777` y sin dejar archivos propiedad de `root`).
+- Lee las credenciales estrictamente desde `infra/.env` en tiempo de ejecución; nunca las escribe dentro del respaldo ni en Git.
+- Genera `manifest.sha256` cubriendo cada volcado SQL y cada objeto de MinIO respaldado.
 
 ---
 
-## 2. Creating a Backup
+## 2. Crear un Respaldo
 
-### Ad-hoc Backup
+### Respaldo Manual (Ad-hoc)
 
 ```bash
+make backup
+# o directamente:
 ./infra/scripts/backup.sh
 ```
 
-Or specify a deterministic destination directory:
+Para indicar un directorio destino específico:
 
 ```bash
 ./infra/scripts/backup.sh --output-dir /var/backups/mlops/manual_snapshot
 ```
 
-### Scheduled Backups (Cron Example)
+### Respaldos Programados (Ejemplo con Cron)
 
-Schedule daily off-peak backups at `02:30 UTC` and retain the last 14 snapshots:
+Programar respaldos diarios en horario de baja carga (`02:30 UTC`) conservando las últimas 14 copias:
 
 ```cron
-30 2 * * * cd /path/to/mlops-opensource && BACKUP_DIR=/var/backups/mlops ./infra/scripts/backup.sh >> /var/log/mlops-backup.log 2>&1
+30 2 * * * cd /ruta/a/mlops-opensource && BACKUP_DIR=/var/backups/mlops ./infra/scripts/backup.sh >> /var/log/mlops-backup.log 2>&1
 0 3 * * * find /var/backups/mlops -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
 ```
 
-> **Off-host copy recommendation**: Synchronize `/var/backups/mlops` to an encrypted remote location (e.g., external S3 bucket or restic/borg repository) to survive host disk failure.
+> **Recomendación de copia externa (*off-host*)**: sincroniza `/var/backups/mlops` hacia un destino remoto cifrado (por ejemplo, un bucket S3 externo o un repositorio `restic`/`borg`) para sobrevivir a fallos de disco del servidor.
 
 ---
 
-## 3. Non-Destructive Restore Verification Drill
+## 3. Simulacro de Restauración No Destructivo
 
-Regularly validate backup usability without touching live production databases or buckets:
+Valida periódicamente que tus respaldos realmente se pueden restaurar sin tocar las bases de datos ni buckets de producción:
 
 ```bash
+make restore-drill
+# o sobre un respaldo específico:
 ./infra/scripts/restore.sh \
   --backup-dir backups/<YYYYMMDD_HHMMSS> \
   --verify-drill
 ```
 
-What `--verify-drill` verifies:
-1. Validates every file against `manifest.sha256` (`sha256sum -c`).
-2. Creates a temporary PostgreSQL database `mlflow_db_restore_drill` (always dropped via `EXIT` trap cleanup).
-3. Restores `postgres/mlflow_db.sql.gz` into `mlflow_db_restore_drill`.
-4. Asserts exact row-count parity for `experiments`, `runs`, `registered_models`, and `model_versions` against the live `mlflow_db`.
-5. Validates `postgres/prefect_db.sql.gz` gzip integrity.
-6. Compares all backed-up objects in `minio/mlflow-artifacts` (including `MLmodel` artifacts) and `minio/dvc-storage` (including `files/md5/` objects) against live MinIO buckets.
+Qué valida `--verify-drill`:
+1. Comprueba el hash de cada archivo contra `manifest.sha256` (`sha256sum -c`).
+2. Crea una base de datos temporal en PostgreSQL llamada `mlflow_db_restore_drill` (que siempre se elimina al salir mediante `trap ... EXIT`).
+3. Restaura `postgres/mlflow_db.sql.gz` dentro de `mlflow_db_restore_drill`.
+4. Compara y exige paridad exacta en el conteo de filas de `experiments`, `runs`, `registered_models` y `model_versions` contra la base activa `mlflow_db`.
+5. Verifica la integridad gzip de `postgres/prefect_db.sql.gz`.
+6. Compara todos los objetos respaldados en `minio/mlflow-artifacts` (incluyendo artefactos `MLmodel`) y `minio/dvc-storage` (incluyendo objetos `files/md5/`) contra los buckets vivos de MinIO.
 
 ---
 
-## 4. Targeted & Full Disaster Recovery
+## 4. Restauración Selectiva y Recuperación ante Desastres
 
-### 4.1 Targeted Database Restore
+### 4.1 Restauración Selectiva de Base de Datos
 
-Restore a specific dump into an empty or recreated target database:
+Restaura un volcado específico sobre una base de datos vacía o recién recreada:
 
 ```bash
 ./infra/scripts/restore.sh \
@@ -90,9 +94,9 @@ Restore a specific dump into an empty or recreated target database:
   --dump-file postgres/mlflow_db.sql.gz
 ```
 
-### 4.2 MinIO Buckets Restore Only
+### 4.2 Restauración Solo de Buckets MinIO
 
-Mirror backed-up buckets back into MinIO (creates buckets if missing):
+Replica los buckets respaldados de vuelta hacia MinIO (crea los buckets si no existen):
 
 ```bash
 ./infra/scripts/restore.sh \
@@ -100,24 +104,24 @@ Mirror backed-up buckets back into MinIO (creates buckets if missing):
   --restore-minio
 ```
 
-### 4.3 Full Disaster Recovery Procedure
+### 4.3 Procedimiento Completo de Recuperación ante Desastres (DR)
 
-Use this sequence when recovering onto a fresh host or after unrecoverable volume corruption:
+Sigue esta secuencia al recuperar la plataforma en un servidor nuevo o tras una corrupción irrecuperable de volúmenes:
 
-1. **Provision environment configuration**:
-   Restore `infra/.env` from your secrets manager (never from Git) or initialize via `make env-init` with the target credentials.
+1. **Aprovisionar configuración de entorno**:
+   Restaura `infra/.env` desde tu gestor de secretos (nunca desde Git) o inicialízalo con `make env-init` y las credenciales objetivo.
 
-2. **Start core storage services only** (avoid starting `mlflow`, `prefect-server`, `prefect-worker`, and `serving` before data is restored):
+2. **Levantar únicamente los servicios de almacenamiento base** (evita iniciar `mlflow`, `prefect-server`, `prefect-worker` y `serving` antes de restaurar los datos):
    ```bash
    docker compose --env-file infra/.env -f infra/docker-compose.yml up -d postgres minio minio-init
    ```
 
-3. **Verify backup integrity** before importing:
+3. **Verificar la integridad del respaldo** antes de importar:
    ```bash
    (cd backups/<YYYYMMDD_HHMMSS> && sha256sum -c manifest.sha256)
    ```
 
-4. **Drop and recreate clean application databases** (if recovering over an existing Postgres volume):
+4. **Eliminar y recrear limpias las bases de datos de aplicación** (si estás recuperando sobre un volumen de PostgreSQL existente):
    ```bash
    docker compose --env-file infra/.env -f infra/docker-compose.yml exec -T postgres \
      psql -U "${POSTGRES_USER}" -d postgres \
@@ -125,7 +129,7 @@ Use this sequence when recovering onto a fresh host or after unrecoverable volum
      -c "DROP DATABASE IF EXISTS prefect_db WITH (FORCE); CREATE DATABASE prefect_db;"
    ```
 
-5. **Restore PostgreSQL databases and MinIO buckets**:
+5. **Restaurar las bases PostgreSQL y los buckets de MinIO**:
    ```bash
    ./infra/scripts/restore.sh \
      --backup-dir backups/<YYYYMMDD_HHMMSS> \
@@ -139,13 +143,13 @@ Use this sequence when recovering onto a fresh host or after unrecoverable volum
      --dump-file postgres/prefect_db.sql.gz
    ```
 
-6. **Bring up the full platform and verify health**:
+6. **Levantar el stack completo y verificar salud**:
    ```bash
    make up
    make serving-health
    ```
 
-7. **Run a post-recovery verification drill**:
+7. **Ejecutar un simulacro de verificación post-recuperación**:
    ```bash
    ./infra/scripts/restore.sh \
      --backup-dir backups/<YYYYMMDD_HHMMSS> \

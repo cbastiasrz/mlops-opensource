@@ -1,26 +1,26 @@
-# Scaling Guide: GPU Training & K3s Horizontal Serving
+# Guía de Escalamiento: Entrenamiento con GPU y Serving Horizontal en K3s
 
-This guide explains how to scale the MLOps platform along two independent dimensions:
+Esta guía explica cómo escalar la plataforma MLOps en dos dimensiones independientes:
 
-1. **Vertical / Accelerator Scaling (GPU)** for experimentation (`jupyter`) and automated training (`prefect-worker`) using Docker Compose + NVIDIA Container Toolkit.
-2. **Horizontal Scaling (K3s / Kubernetes)** for stateless inference (`mlops-serving`) with `Deployment`, `Service`, and `HorizontalPodAutoscaler` manifests.
+1. **Escalamiento Vertical / Aceleración por Hardware (GPU)** para experimentación (`jupyter`) y entrenamiento automatizado (`prefect-worker`) mediante Docker Compose + NVIDIA Container Toolkit.
+2. **Escalamiento Horizontal (K3s / Kubernetes)** para inferencia *stateless* (`mlops-serving`) mediante manifiestos `Deployment`, `Service` y `HorizontalPodAutoscaler`.
 
 ---
 
-## 1. Enabling NVIDIA GPU Support (Docker Compose)
+## 1. Habilitar Soporte de GPU NVIDIA (Docker Compose)
 
-### Prerequisites
+### Requisitos Previos
 
-1. A Linux host with a supported NVIDIA GPU and NVIDIA driver installed (`nvidia-smi` works on the host).
-2. [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) installed and configured for Docker:
+1. Servidor Linux con GPU NVIDIA compatible y driver instalado (`nvidia-smi` operativo en el host).
+2. [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) instalado y configurado para Docker:
    ```bash
    sudo nvidia-ctk runtime configure --runtime=docker
    sudo systemctl restart docker
    ```
 
-### Launching the Stack with GPU Reservations
+### Levantar el Stack con Reserva de GPU
 
-Layer `infra/docker-compose.gpu.yml` on top of the base `infra/docker-compose.yml`:
+Aplica el archivo override `infra/docker-compose.gpu.yml` sobre el `infra/docker-compose.yml` base:
 
 ```bash
 docker compose --env-file infra/.env \
@@ -28,9 +28,9 @@ docker compose --env-file infra/.env \
   -f infra/docker-compose.gpu.yml up -d
 ```
 
-This reserves 1 NVIDIA GPU (`driver: nvidia`, `capabilities: [gpu]`) for both `prefect-worker` and `jupyter` while preserving all base security, network isolation (`mlops-net`), and resource limit settings.
+Esto reserva 1 GPU NVIDIA (`driver: nvidia`, `capabilities: [gpu]`) tanto para `prefect-worker` como para `jupyter`, manteniendo intactas todas las reglas base de seguridad, aislamiento en `mlops-net` y límites de recursos.
 
-### Verifying GPU Access Inside Containers
+### Verificar Acceso a GPU dentro de los Contenedores
 
 ```bash
 docker compose --env-file infra/.env \
@@ -39,34 +39,34 @@ docker compose --env-file infra/.env \
   exec -T prefect-worker nvidia-smi
 ```
 
-> **Note**: To target specific GPUs on multi-GPU hosts, override `NVIDIA_VISIBLE_DEVICES` (for example `NVIDIA_VISIBLE_DEVICES=0`). Never use `:latest` base images when adding CUDA/PyTorch dependencies—pin exact CUDA-compatible versions in `docker/requirements-training.txt` and `docker/training.Dockerfile`.
+> **Nota**: en servidores con múltiples GPUs puedes seleccionar una GPU específica sobrescribiendo `NVIDIA_VISIBLE_DEVICES` (por ejemplo `NVIDIA_VISIBLE_DEVICES=0`). Al añadir dependencias CUDA/PyTorch, nunca utilices etiquetas `:latest`: fija versiones exactas compatibles con CUDA en `docker/requirements-training.txt` y `docker/training.Dockerfile`.
 
 ---
 
-## 2. Horizontal Serving Scaling on K3s / Kubernetes
+## 2. Escalamiento Horizontal de Serving en K3s / Kubernetes
 
-The FastAPI serving tier (`mlops-serving`) is stateless and loads its `champion` model via MLflow's `--serve-artifacts` HTTP proxy, allowing safe horizontal scaling without exposing S3/MinIO or PostgreSQL credentials to inference pods.
+La capa de inferencia FastAPI (`mlops-serving`) es *stateless* y carga su modelo `champion` a través del proxy HTTP `--serve-artifacts` de MLflow, lo que permite escalarla horizontalmente de forma segura sin exponer credenciales de S3/MinIO ni PostgreSQL en los pods de inferencia.
 
-### Manifests Overview
+### Resumen de Manifiestos
 
-- `infra/k8s/serving-deployment.yaml`: Runs `mlops-serving` with `replicas: 2`, pinned GHCR image (`ghcr.io/cbastiasrz/mlops-serving:0.3.0`), non-root `securityContext` (`uid=1000`, `allowPrivilegeEscalation: false`, dropped Linux capabilities), `/health` readiness and `/health/live` liveness probes, CPU/memory requests & limits, and Prometheus scrape annotations.
-- `infra/k8s/serving-service.yaml`: Exposes `ClusterIP` Service `mlops-serving` on port `80` -> container port `8000`.
-- `infra/k8s/serving-hpa.yaml`: `autoscaling/v2` `HorizontalPodAutoscaler` scaling between `2` and `6` replicas targeting `70%` average CPU utilization and `80%` average memory utilization.
+- `infra/k8s/serving-deployment.yaml`: ejecuta `mlops-serving` con `replicas: 2`, imagen GHCR fijada (`ghcr.io/cbastiasrz/mlops-serving:0.3.0`), `securityContext` non-root (`uid=1000`, `allowPrivilegeEscalation: false`, capabilities de Linux descartadas), sondas de readiness (`/health`) y liveness (`/health/live`), `requests`/`limits` de CPU y memoria, y anotaciones de scrape para Prometheus.
+- `infra/k8s/serving-service.yaml`: expone el Service `ClusterIP` `mlops-serving` en el puerto `80` → puerto `8000` del contenedor.
+- `infra/k8s/serving-hpa.yaml`: `HorizontalPodAutoscaler` (`autoscaling/v2`) que escala entre `2` y `6` réplicas con objetivos de `70%` de uso promedio de CPU y `80%` de memoria.
 
-### Prerequisites on K3s
+### Requisitos Previos en K3s
 
-- K3s cluster installed (includes `metrics-server` by default, required for HPA).
-- MLflow reachable from the cluster at `http://mlflow.mlops.svc.cluster.local:5000` (update `MLFLOW_TRACKING_URI` in `serving-deployment.yaml` or via Kustomize/Helm if deployed in a different namespace).
-- If the GHCR image repository is private, create an `imagePullSecret` using a scoped read-only PAT (never hardcode credentials in manifests):
+- Clúster K3s instalado (incluye `metrics-server` por defecto, necesario para HPA).
+- MLflow accesible desde el clúster en `http://mlflow.mlops.svc.cluster.local:5000` (ajusta `MLFLOW_TRACKING_URI` en `serving-deployment.yaml` o vía Kustomize/Helm si lo despliegas en otro namespace).
+- Si el repositorio de imágenes en GHCR es privado, crea un `imagePullSecret` usando un PAT de solo lectura (`read:packages`) y nunca incrustes credenciales en los manifiestos:
   ```bash
   kubectl -n mlops create secret docker-registry ghcr-pull-secret \
     --docker-server=ghcr.io \
-    --docker-username="<github-user>" \
-    --docker-password="<read-packages-token>"
+    --docker-username="<usuario-github>" \
+    --docker-password="<token-read-packages>"
   ```
-  Then reference `imagePullSecrets: [{ name: ghcr-pull-secret }]` in the pod spec.
+  Luego referencia `imagePullSecrets: [{ name: ghcr-pull-secret }]` en la especificación del pod.
 
-### Deploying to K3s
+### Despliegue en K3s
 
 ```bash
 kubectl create namespace mlops --dry-run=client -o yaml | kubectl apply -f -
@@ -77,22 +77,22 @@ kubectl -n mlops apply \
   -f infra/k8s/serving-hpa.yaml
 ```
 
-### Updating to a New Immutable Release
+### Actualización a una Nueva Versión Inmutable
 
-Always roll out immutable semver or commit-SHA tags built by `.github/workflows/ci-cd.yml` (never `:latest`):
+Despliega siempre etiquetas inmutables (versión semántica o hash SHA de commit) generadas por `.github/workflows/ci-cd.yml`, nunca `:latest`:
 
 ```bash
 kubectl -n mlops set image deployment/mlops-serving \
-  serving=ghcr.io/cbastiasrz/mlops-serving:<semver-or-sha>
+  serving=ghcr.io/cbastiasrz/mlops-serving:<semver-o-sha>
 kubectl -n mlops rollout status deployment/mlops-serving
 ```
 
-### Verification Commands
+### Comandos de Verificación
 
 ```bash
 kubectl -n mlops get deploy,svc,hpa,pods -l app.kubernetes.io/name=mlops-serving
 kubectl -n mlops describe hpa mlops-serving
 kubectl -n mlops port-forward svc/mlops-serving 8080:80
-# In another terminal:
+# En otra terminal:
 curl -fsS http://127.0.0.1:8080/health
 ```
