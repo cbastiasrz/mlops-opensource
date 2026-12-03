@@ -9,7 +9,12 @@ docs/
 notebooks/
 mlruns/
 mlartifacts/
-data/
+data/**
+!data/**/*.dvc
+.dvc/cache/
+.dvc/tmp/
+.dvc/config.local
+backups/
 __pycache__/
 *.py[oc]
 *.egg-info

@@ -103,7 +103,7 @@ jobs:
           - name: mlops-airflow
             dockerfile: docker/airflow.Dockerfile
             target: ""
-            smoke_cmd: "python -c 'import airflow; from airflow.providers.docker.operators.docker import DockerOperator; from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator' && python -m unittest /workspace/tests/unit/test_phase5_airflow_dags.py -v"
+            smoke_cmd: "python -c 'import airflow; from airflow.providers.docker.operators.docker import DockerOperator; from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator' && python -m unittest discover -s /workspace/tests/unit -p test_phase5_airflow_dags.py -v"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -127,7 +127,7 @@ jobs:
           docker build "${build_args[@]}" .
 
           # Verify non-root execution
-          uid="$(docker run --rm "${{ matrix.name }}:ci-test" id -u)"
+          uid="$(docker run --rm --entrypoint sh "${{ matrix.name }}:ci-test" -c 'id -u')"
           echo "Container runtime UID: ${uid}"
           if [[ "${uid}" -eq 0 ]]; then
             echo "ERROR: Container '${{ matrix.name }}' must not run as root (UID 0)."
@@ -135,7 +135,7 @@ jobs:
           fi
 
           # Verify runtime/trainer/airflow imports & DAG tests
-          docker run --rm -v "${PWD}/tests:/workspace/tests:ro" "${{ matrix.name }}:ci-test" sh -c "${{ matrix.smoke_cmd }}"
+          docker run --rm --entrypoint sh -v "${PWD}/tests:/workspace/tests:ro" "${{ matrix.name }}:ci-test" -c "${{ matrix.smoke_cmd }}"
 
           docker images "${{ matrix.name }}:ci-test" --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
 

@@ -62,6 +62,65 @@ class _SklearnLikeAdapter:
         return outputs
 
 
+class _XgboostNativeAdapter:
+    """Native XGBoost Booster adapter (loads model.xgb directly without requiring scikit-learn)."""
+
+    def __init__(self, model_dir: Path) -> None:
+        import xgboost as xgb
+
+        self._xgb = xgb
+        candidates = [
+            model_dir / "model.xgb",
+            model_dir / "model.ubj",
+            model_dir / "model.json",
+        ]
+        model_file = next((p for p in candidates if p.is_file()), None)
+        if model_file is None:
+            globbed = sorted(
+                list(model_dir.rglob("*.xgb"))
+                + list(model_dir.rglob("*.ubj"))
+                + list(model_dir.rglob("*.json"))
+            )
+            if not globbed:
+                raise FileNotFoundError(f"No XGBoost model artifact found inside {model_dir}.")
+            model_file = globbed[0]
+
+        booster = xgb.Booster()
+        booster.load_model(str(model_file))
+        self._booster = booster
+
+    def predict_batch(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        feature_columns: Sequence[str],
+        class_labels: Mapping[int, str],
+    ) -> list[dict[str, Any]]:
+        import numpy as np
+
+        frame = build_feature_dataframe(records, feature_columns=feature_columns)
+        dmatrix = self._xgb.DMatrix(frame)
+        raw = np.asarray(self._booster.predict(dmatrix), dtype=np.float64)
+
+        outputs: list[dict[str, Any]] = []
+        if raw.ndim == 2 and raw.shape[1] == len(class_labels):
+            for row in raw:
+                probs = [float(np.clip(val, 0.0, 1.0)) for val in row]
+                pred_cls = int(np.argmax(row))
+                outputs.append(
+                    map_prediction_output(pred_cls, probs, class_labels=class_labels)
+                )
+        else:
+            for val in raw.ravel():
+                p1 = float(np.clip(val, 0.0, 1.0))
+                probs = [1.0 - p1, p1]
+                pred_cls = 1 if p1 >= 0.5 else 0
+                outputs.append(
+                    map_prediction_output(pred_cls, probs, class_labels=class_labels)
+                )
+        return outputs
+
+
 class _OnnxRuntimeAdapter:
     """Pure onnxruntime adapter (zero dependency on `onnx`, `pandas`, or `sklearn`)."""
 
@@ -177,9 +236,7 @@ def load_native_adapter(loader_type: str, model_dir: Path) -> ModelAdapter:
         return _SklearnLikeAdapter(mlflow.sklearn.load_model(str(model_dir)))
 
     if loader_type == "xgboost":
-        import mlflow.xgboost
-
-        return _SklearnLikeAdapter(mlflow.xgboost.load_model(str(model_dir)))
+        return _XgboostNativeAdapter(model_dir)
 
     if loader_type == "onnxruntime":
         return _OnnxRuntimeAdapter(model_dir)

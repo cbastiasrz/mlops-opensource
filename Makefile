@@ -17,7 +17,7 @@ build:
 	$(COMPOSE) --profile jobs build
 
 up:
-	$(COMPOSE) up -d
+	$(COMPOSE) up -d --remove-orphans
 
 down:
 	$(COMPOSE) down

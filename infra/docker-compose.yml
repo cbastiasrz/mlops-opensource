@@ -242,8 +242,8 @@ services:
       AUDIT_S3_SECRET_KEY: ${AUDIT_S3_SECRET_KEY}
       AUDIT_S3_ENDPOINT_URL: ${AUDIT_S3_ENDPOINT_URL:-http://minio:9000}
       MINIO_AUDIT_BUCKET: ${MINIO_AUDIT_BUCKET:-inference-logs}
-    command:
-      - bash
+    entrypoint:
+      - /bin/bash
       - /opt/airflow/scripts/init-airflow.sh
     deploy:
       resources:

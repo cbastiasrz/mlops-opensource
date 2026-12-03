@@ -13,12 +13,17 @@ from typing import Any
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DAGS_DIR = REPO_ROOT / "airflow" / "dags"
+AIRFLOW_HOME_DIR = Path("/opt/airflow")
+if (REPO_ROOT / "airflow" / "dags").is_dir():
+    DAGS_DIR = REPO_ROOT / "airflow" / "dags"
+    CATALOG_FILE = REPO_ROOT / "models" / "catalog.yaml"
+else:
+    DAGS_DIR = AIRFLOW_HOME_DIR / "dags"
+    CATALOG_FILE = AIRFLOW_HOME_DIR / "models" / "catalog.yaml"
 
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(DAGS_DIR) not in sys.path:
-    sys.path.insert(0, str(DAGS_DIR))
+for _p in (REPO_ROOT, AIRFLOW_HOME_DIR, DAGS_DIR):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 def _has_real_airflow() -> bool:
     try:
@@ -175,7 +180,7 @@ class TestAirflowDAGStaticAudit(unittest.TestCase):
 
         for py_file in py_files:
             content = py_file.read_text(encoding="utf-8")
-            with self.subTest(file=str(py_file.relative_to(REPO_ROOT))):
+            with self.subTest(file=py_file.name):
                 self.assertNotIn(
                     "MINIO_ROOT_",
                     content,
@@ -217,7 +222,7 @@ class TestAirflowDAGsIntegrityAndPortability(unittest.TestCase):
                 os.environ,
                 {
                     "AIRFLOW_EXECUTION_BACKEND": "docker",
-                    "MODEL_CATALOG_PATH": str(REPO_ROOT / "models" / "catalog.yaml"),
+                    "MODEL_CATALOG_PATH": str(CATALOG_FILE),
                 },
                 clear=False,
             ),
@@ -262,7 +267,7 @@ class TestAirflowDAGsIntegrityAndPortability(unittest.TestCase):
                     "AIRFLOW_K8S_NAMESPACE": "mlops-prod",
                     "IMAGE_REGISTRY": "ghcr.io/example",
                     "MLOPS_IMAGE_TAG": "0.5.0",
-                    "MODEL_CATALOG_PATH": str(REPO_ROOT / "models" / "catalog.yaml"),
+                    "MODEL_CATALOG_PATH": str(CATALOG_FILE),
                 },
                 clear=False,
             ),
