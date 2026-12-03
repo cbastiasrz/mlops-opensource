@@ -222,6 +222,68 @@ class TestPhase5CatalogAndContracts(unittest.TestCase):
         batch = AuditEventBatch(events=[event])
         self.assertEqual(len(batch.events), 1)
 
+        for bad_model_name in ("../escape", "bad/slash", "UpperCase", "x", "space name"):
+            with self.subTest(bad_model_name=bad_model_name):
+                with self.assertRaises(ValidationError):
+                    AuditEvent(
+                        model_name=bad_model_name,
+                        model_version="1",
+                        runtime_group="runtime-ml-sklearn",
+                        prediction=1,
+                        predicted_label="benign",
+                        probability=0.95,
+                        latency_ms=4.2,
+                        features_json='{"mean radius": 12.0}',
+                    )
+
+    def test_catalog_defaults_inheritance_and_nested_drift_thresholds_merge(self) -> None:
+        from src.common.catalog import load_catalog
+
+        yaml_text = """
+version: "1"
+defaults:
+  model_alias: staging
+  timeout_seconds: 22.5
+  max_batch_size: 250
+  owner: custom-team
+  drift_thresholds:
+    stattest_threshold: 0.01
+    drift_share_threshold: 0.45
+    key_feature_drift_count_threshold: 2
+    min_current_rows: 50
+models:
+  - model_name: inherited-model
+    runtime_group: runtime-ml-sklearn
+    runtime_url: http://runtime-sklearn:8001
+    loader_type: sklearn
+    train_image: mlops-runtime-sklearn-trainer:0.5.0
+    serve_image: mlops-runtime-sklearn-worker:0.5.0
+    train_module: src.models.train
+    class_labels:
+      0: malignant
+      1: benign
+    feature_columns:
+      - f1
+      - f2
+    drift_thresholds:
+      min_current_rows: 10
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_file = Path(tmp) / "catalog.yaml"
+            cat_file.write_text(yaml_text, encoding="utf-8")
+            catalog = load_catalog(cat_file)
+            entry = catalog.get_model("inherited-model")
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.model_alias, "staging")
+            self.assertEqual(entry.timeout_seconds, 22.5)
+            self.assertEqual(entry.max_batch_size, 250)
+            self.assertEqual(entry.owner, "custom-team")
+            self.assertEqual(entry.drift_thresholds.stattest_threshold, 0.01)
+            self.assertEqual(entry.drift_thresholds.drift_share_threshold, 0.45)
+            self.assertEqual(entry.drift_thresholds.key_feature_drift_count_threshold, 2)
+            self.assertEqual(entry.drift_thresholds.min_current_rows, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from src.common.catalog import MODEL_NAME_PATTERN
+
+_AUDIT_MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 
 DEFAULT_MULTI_PREDICT_TIMEOUT_SECONDS = 25.0
 MAX_MULTI_PREDICT_TIMEOUT_SECONDS = 30.0
@@ -221,6 +226,16 @@ class AuditEvent(BaseModel):
     probability: float | None = None
     latency_ms: float = Field(..., ge=0.0)
     features_json: str = Field(..., min_length=2)
+
+    @field_validator("model_name")
+    @classmethod
+    def _validate_model_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not _AUDIT_MODEL_NAME_RE.match(clean):
+            raise ValueError(
+                f"Invalid audit model_name {value!r}: must match {MODEL_NAME_PATTERN}."
+            )
+        return clean
 
 
 class AuditEventBatch(BaseModel):

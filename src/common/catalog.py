@@ -12,7 +12,8 @@ MAX_MODEL_TIMEOUT_SECONDS = 60.0
 DEFAULT_MODEL_TIMEOUT_SECONDS = 15.0
 MAX_BATCH_SIZE_LIMIT = 5000
 
-_MODEL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+MODEL_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{1,63}$"
+_MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 _ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _PINNED_IMAGE_RE = re.compile(r"^[^:\s]+(:[^:/\s]+|@sha256:[0-9a-f]{64})$")
 
@@ -248,6 +249,22 @@ def _resolve_catalog_path(path: Path | str | None) -> Path:
     return repo_relative
 
 
+def _merge_model_defaults(
+    defaults: dict[str, Any],
+    item: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply top-level catalog defaults to a model entry (merging nested dicts like drift_thresholds)."""
+    merged: dict[str, Any] = {}
+    for key, val in defaults.items():
+        merged[key] = dict(val) if isinstance(val, dict) else val
+    for key, val in item.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **val}
+        else:
+            merged[key] = val
+    return merged
+
+
 def load_catalog(
     path: Path | str | None = None,
     *,
@@ -265,6 +282,13 @@ def load_catalog(
     if not isinstance(raw_data, dict):
         raise ValueError(f"Model catalog must be a YAML mapping, got {type(raw_data).__name__}.")
 
+    raw_defaults = raw_data.get("defaults")
+    if raw_defaults is not None and not isinstance(raw_defaults, dict):
+        raise ValueError(
+            f"Model catalog 'defaults' must be a YAML mapping, got {type(raw_defaults).__name__}."
+        )
+    defaults_map: dict[str, Any] = dict(raw_defaults) if isinstance(raw_defaults, dict) else {}
+
     registry_override = (
         image_registry if image_registry is not None else os.getenv("IMAGE_REGISTRY", "").strip() or None
     )
@@ -272,13 +296,13 @@ def load_catalog(
         image_tag if image_tag is not None else os.getenv("MLOPS_IMAGE_TAG", "").strip() or None
     )
 
-    if registry_override or tag_override:
-        raw_models = raw_data.get("models")
-        if isinstance(raw_models, list):
-            updated_models: list[Any] = []
-            for item in raw_models:
-                if isinstance(item, dict):
-                    copied = dict(item)
+    raw_models = raw_data.get("models")
+    if isinstance(raw_models, list) and (defaults_map or registry_override or tag_override):
+        updated_models: list[Any] = []
+        for item in raw_models:
+            if isinstance(item, dict):
+                copied = _merge_model_defaults(defaults_map, item) if defaults_map else dict(item)
+                if registry_override or tag_override:
                     if "train_image" in copied and isinstance(copied["train_image"], str):
                         copied["train_image"] = resolve_image_reference(
                             copied["train_image"],
@@ -291,10 +315,10 @@ def load_catalog(
                             image_registry=registry_override,
                             image_tag=tag_override,
                         )
-                    updated_models.append(copied)
-                else:
-                    updated_models.append(item)
-            raw_data = dict(raw_data)
-            raw_data["models"] = updated_models
+                updated_models.append(copied)
+            else:
+                updated_models.append(item)
+        raw_data = dict(raw_data)
+        raw_data["models"] = updated_models
 
     return ModelCatalog.model_validate(raw_data)

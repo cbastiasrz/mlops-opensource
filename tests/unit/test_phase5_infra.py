@@ -196,6 +196,15 @@ class TestPhase5InfrastructureAndSecurity(unittest.TestCase):
         self.assertTrue(VERIFY_PHASE5_SCRIPT.is_file())
         self.assertGreater(VERIFY_PHASE5_SCRIPT.stat().st_size, 0)
 
+        for legacy_name in ("verify-phase2.sh", "verify-phase3.sh", "verify-phase4.sh"):
+            legacy_script = REPO_ROOT / "infra" / "scripts" / legacy_name
+            with self.subTest(script=legacy_name):
+                self.assertTrue(legacy_script.is_file())
+                legacy_text = legacy_script.read_text(encoding="utf-8")
+                self.assertIn("verify-phase5.sh", legacy_text)
+                self.assertNotIn("prefect-worker", legacy_text)
+                self.assertNotIn("PREFECT_PORT", legacy_text)
+
         gpu_text = _strip_all_yaml_comments(GPU_COMPOSE_FILE.read_text(encoding="utf-8"))
         self.assertIn("runtime-torch-gpu", gpu_text)
         self.assertIn("driver: nvidia", gpu_text)
