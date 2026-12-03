@@ -1,26 +1,24 @@
-# Guía de Escalamiento: Entrenamiento con GPU y Serving Horizontal en K3s
+# Guía de Escalamiento: GPU y Kubernetes (K3s)
 
-Esta guía explica cómo escalar la plataforma MLOps en dos dimensiones independientes:
+Cuando un solo servidor con CPU ya no alcanza —ya sea porque entrenas redes neuronales pesadas o porque recibes muchas peticiones por segundo— puedes escalar la plataforma en dos direcciones independientes:
 
-1. **Escalamiento Vertical / Aceleración por Hardware (GPU)** para el runtime Deep Learning (`runtime-torch-gpu`, perfil `gpu`) y experimentación (`jupyter`, perfil `experimentation`) mediante Docker Compose + NVIDIA Container Toolkit.
-2. **Escalamiento Horizontal (K3s / Kubernetes)** para la arquitectura multi-modelo (`gateway`, `runtime-sklearn`, `runtime-gbdt`, `runtime-onnx`, `runtime-torch-gpu`, `audit-collector`, `pushgateway`) en `infra/k8s/multimodel/` mediante `Deployment`, `Service` y `HorizontalPodAutoscaler`.
+1. **Escalamiento vertical con GPU NVIDIA** (Docker Compose + NVIDIA Container Toolkit).
+2. **Escalamiento horizontal con varias réplicas** (Kubernetes / K3s + *HorizontalPodAutoscaler*).
 
 ---
 
-## 1. Habilitar Soporte de GPU NVIDIA (Docker Compose)
+## 1. Habilitar GPU NVIDIA en Docker Compose
 
-### Requisitos Previos
-
-1. Servidor Linux con GPU NVIDIA compatible y driver instalado (`nvidia-smi` operativo en el host).
-2. [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) instalado y configurado para Docker:
+### Requisitos previos en el servidor
+1. GPU NVIDIA con el driver de Linux instalado (comprueba que `nvidia-smi` funcione en tu terminal).
+2. **NVIDIA Container Toolkit** instalado y registrado como runtime en Docker:
    ```bash
    sudo nvidia-ctk runtime configure --runtime=docker
    sudo systemctl restart docker
    ```
 
-### Levantar el Stack con Reserva de GPU
-
-Aplica el archivo override `infra/docker-compose.gpu.yml` sobre el `infra/docker-compose.yml` base:
+### Levantar el stack con soporte GPU
+Combina el archivo base `infra/docker-compose.yml` con la extensión `infra/docker-compose.gpu.yml` y el perfil `gpu`:
 
 ```bash
 docker compose --env-file infra/.env \
@@ -29,10 +27,9 @@ docker compose --env-file infra/.env \
   --profile gpu up -d
 ```
 
-Esto habilita `runtime-torch-gpu` con 1 GPU NVIDIA (`driver: nvidia`, `capabilities: [gpu]`) y opcionalmente `jupyter` bajo `--profile experimentation`, manteniendo intactas todas las reglas base de seguridad, aislamiento en `mlops-net` y límites de recursos.
+Esto levanta el servicio `runtime-torch-gpu` con acceso a 1 GPU NVIDIA (y si agregas `--profile experimentation`, también habilita GPU en JupyterLab).
 
-### Verificar Acceso a GPU dentro de los Contenedores
-
+### Comprobar que el contenedor ve la GPU
 ```bash
 docker compose --env-file infra/.env \
   -f infra/docker-compose.yml \
@@ -40,60 +37,73 @@ docker compose --env-file infra/.env \
   --profile gpu exec -T runtime-torch-gpu nvidia-smi
 ```
 
-> **Nota**: en servidores con múltiples GPUs puedes seleccionar una GPU específica sobrescribiendo `NVIDIA_VISIBLE_DEVICES` (por ejemplo `NVIDIA_VISIBLE_DEVICES=0`). Al añadir dependencias CUDA/PyTorch, nunca utilices etiquetas `:latest`: fija versiones exactas compatibles con CUDA en `docker/runtimes/requirements-runtime-torch-gpu.txt` y `docker/runtimes/runtime-dl-torch-gpu.Dockerfile`.
+> **Estado actual del soporte GPU (importante)**: `runtime-torch-gpu` se incluye hoy como **plantilla lista para extender** (solo target `worker` en `docker/runtimes/runtime-dl-torch-gpu.Dockerfile`, sin target `trainer`, sin modelo piloto en `models/catalog.yaml` y fuera de la matriz CPU de CI/CD). Si tienes varias GPUs, elige cuál usar definiendo `NVIDIA_VISIBLE_DEVICES=0` en `infra/.env`.
 
 ---
 
-## 2. Escalamiento Horizontal de Serving en K3s / Kubernetes
+## 2. Escalamiento horizontal en Kubernetes / K3s
 
-La capa de inferencia FastAPI (`mlops-serving`) es *stateless* y carga su modelo `champion` a través del proxy HTTP `--serve-artifacts` de MLflow, lo que permite escalarla horizontalmente de forma segura sin exponer credenciales de S3/MinIO ni PostgreSQL en los pods de inferencia.
+### ¿Por qué es fácil escalar la capa de inferencia?
+El **FastAPI Gateway** y los **Golden Runtimes** no guardan estado permanente: descargan los modelos bajo demanda desde MLflow (`--serve-artifacts`) hacia un disco temporal (`emptyDir`) y envían las auditorías a `audit-collector`. Esto permite levantar múltiples réplicas automáticamente según el uso de CPU sin compartir credenciales S3 ni de PostgreSQL en los pods de inferencia.
 
-### Resumen de Manifiestos (`infra/k8s/multimodel/`)
+### Qué manifiestos incluye `infra/k8s/multimodel/`
 
-- `gateway-deployment.yaml`, `gateway-service.yaml`, `gateway-hpa.yaml`: Gateway FastAPI multi-modelo (`minReplicas: 2`, `maxReplicas: 6`, cero dependencias ML/DL, cero credenciales S3/DB).
-- `runtime-sklearn-deployment.yaml`, `runtime-gbdt-deployment.yaml`, `runtime-onnx-deployment.yaml`: Golden Runtimes CPU con `Deployment` + `Service` + `HorizontalPodAutoscaler` (`minReplicas: 1`, `emptyDir` en `/var/lib/mlops/model_cache`, `runAsNonRoot: true`, `capabilities.drop: [ALL]`).
-- `runtime-torch-gpu-deployment.yaml`: plantilla GPU con reserva `nvidia.com/gpu: "1"`.
-- `audit-collector-deployment.yaml`: recolector Parquet con credenciales vía `secretKeyRef` (`mlops-audit-s3-secret`).
-- `pushgateway-deployment.yaml`: `prom/pushgateway:v1.11.0` para métricas de drift de contenedores efímeros `monitoring-evidently`.
+| Archivo | Qué despliega |
+| --- | --- |
+| `gateway-deployment.yaml`, `gateway-service.yaml`, `gateway-hpa.yaml` | Gateway FastAPI multi-modelo (`minReplicas: 2`, `maxReplicas: 6`, sin librerías ML ni secretos S3/DB). |
+| `runtime-sklearn-deployment.yaml` | Runtime `sklearn` + Service + HPA (`1` a `5` réplicas, caché en `emptyDir`). |
+| `runtime-gbdt-deployment.yaml` | Runtime `xgboost` + Service + HPA (`1` a `5` réplicas). |
+| `runtime-onnx-deployment.yaml` | Runtime `onnxruntime` + Service + HPA (`1` a `5` réplicas). |
+| `runtime-torch-gpu-deployment.yaml` | Plantilla GPU con solicitud `nvidia.com/gpu: "1"`. |
+| `audit-collector-deployment.yaml` | Recolector Parquet con credenciales S3 inyectadas mediante `Secret`. |
+| `pushgateway-deployment.yaml` | Prometheus Pushgateway (`v1.11.0`) para métricas de drift de pods efímeros. |
 
-### Requisitos Previos en K3s
+Todos los pods cumplen buenas prácticas de seguridad: `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, límites de CPU/RAM y sondas `readinessProbe` / `livenessProbe`.
 
-- Clúster K3s instalado (incluye `metrics-server` por defecto, necesario para HPA).
-- MLflow accesible desde el clúster en `http://mlflow.mlops.svc.cluster.local:5000` (ajusta `MLFLOW_TRACKING_URI` en `infra/k8s/multimodel/runtime-*-deployment.yaml` o vía Kustomize/Helm si lo despliegas en otro namespace).
-- Crea el Kubernetes `Secret` `mlops-audit-s3-secret` con `AUDIT_S3_ACCESS_KEY` y `AUDIT_S3_SECRET_KEY` para `audit-collector` (y `mlops-dvc-s3-secret` para `KubernetesPodOperator` en Airflow).
-- Si el repositorio de imágenes en GHCR es privado, crea un `imagePullSecret` usando un PAT de solo lectura (`read:packages`) y nunca incrustes credenciales en los manifiestos:
-  ```bash
-  kubectl -n mlops create secret docker-registry ghcr-pull-secret \
-    --docker-server=ghcr.io \
-    --docker-username="<usuario-github>" \
-    --docker-password="<token-read-packages>"
-  ```
-  Luego referencia `imagePullSecrets: [{ name: ghcr-pull-secret }]` en la especificación del pod.
+### Requisitos previos en tu clúster K3s / Kubernetes
+1. **Clúster operativo con `metrics-server`** (K3s lo incluye por defecto; es obligatorio para que funcione el HPA).
+2. **Plano de datos/control disponible**: `infra/k8s/multimodel/` cubre la capa de inferencia, auditoría y Pushgateway. PostgreSQL, MinIO, MLflow, Airflow (con `AIRFLOW_EXECUTION_BACKEND=kubernetes`), Prometheus/Grafana y un Ingress con HTTPS/autenticación deben desplegarse en el namespace `mlops` (o ajustando las URLs en los manifiestos).
+3. **Crear los `Secret` de S3** (nunca en texto plano dentro de los YAML):
+   ```bash
+   kubectl create namespace mlops --dry-run=client -o yaml | kubectl apply -f -
 
-### Despliegue en K3s
+   kubectl -n mlops create secret generic mlops-audit-s3-secret \
+     --from-literal=AUDIT_S3_ACCESS_KEY="<tu-audit-key>" \
+     --from-literal=AUDIT_S3_SECRET_KEY="<tu-audit-secret>"
+
+   kubectl -n mlops create secret generic mlops-dvc-s3-secret \
+     --from-literal=DVC_S3_ACCESS_KEY="<tu-dvc-key>" \
+     --from-literal=DVC_S3_SECRET_KEY="<tu-dvc-secret>"
+   ```
+4. *(Solo si tu registro GHCR es privado)* Crear un `imagePullSecret` con un token de solo lectura (`read:packages`):
+   ```bash
+   kubectl -n mlops create secret docker-registry ghcr-pull-secret \
+     --docker-server=ghcr.io \
+     --docker-username="<tu-usuario-github>" \
+     --docker-password="<token-read-packages>"
+   ```
+   y añadir `imagePullSecrets: [{ name: ghcr-pull-secret }]` en los `Deployment`.
+
+### Desplegar y verificar en K3s
 
 ```bash
-kubectl create namespace mlops --dry-run=client -o yaml | kubectl apply -f -
-
+# Aplicar todos los manifiestos de serving/auditoría/pushgateway
 kubectl -n mlops apply -f infra/k8s/multimodel/
+
+# Ver el estado de pods, servicios y autoescaladores (HPA)
+kubectl -n mlops get deploy,svc,hpa,pods -l app.kubernetes.io/part-of=mlops-platform
+
+# Abrir un túnel local temporal hacia el Gateway para probarlo
+kubectl -n mlops port-forward svc/gateway 8080:8000
+# En otra terminal:
+curl -fsS http://127.0.0.1:8080/health
 ```
 
-### Actualización a una Nueva Versión Inmutable
-
-Despliega siempre etiquetas inmutables (versión semántica o hash SHA de commit) generadas por `.github/workflows/ci-cd.yml`, nunca `:latest`:
+### Actualizar a una nueva versión (sin `:latest`)
+Usa siempre el tag inmutable (versión semántica o `sha-...`) publicado por GitHub Actions:
 
 ```bash
 kubectl -n mlops set image deployment/mlops-gateway \
   gateway=ghcr.io/cbastiasrz/mlops-gateway:<semver-o-sha>
 kubectl -n mlops rollout status deployment/mlops-gateway
-```
-
-### Comandos de Verificación
-
-```bash
-kubectl -n mlops get deploy,svc,hpa,pods -l app.kubernetes.io/part-of=mlops-platform
-kubectl -n mlops describe hpa mlops-gateway-hpa
-kubectl -n mlops port-forward svc/gateway 8080:8000
-# En otra terminal:
-curl -fsS http://127.0.0.1:8080/health
 ```

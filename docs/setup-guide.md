@@ -1,23 +1,31 @@
-# Guía de Instalación y Operación desde Cero
+# Guía de Instalación y Primer Uso (Desde Cero)
 
-Esta guía documenta paso a paso cómo instalar, configurar, desplegar, verificar y operar la plataforma **MLOps Open Source Multi-Modelo sobre Docker y Kubernetes** desde un clon limpio del repositorio.
-
-La plataforma implementa el ciclo de vida completo de Machine Learning multi-modelo en contenedores aislados sobre la red Docker `mlops-net`: experimentación opcional (**JupyterLab** bajo perfil `experimentation`), tracking y Model Registry (**MLflow** con proxy `--serve-artifacts`), almacenamiento (**PostgreSQL** + **MinIO**), versionado de datos (**DVC**), orquestación agnóstica (**Apache Airflow 2.10.5**), inferencia multi-modelo HTTP directo (**FastAPI Gateway** + **Golden Runtimes** `sklearn`/`gbdt`/`onnx`/`torch-gpu` con caché LRU + *singleflight*), auditoría Parquet (**Audit Collector**), observabilidad (**Prometheus**, **Pushgateway**, **Grafana**, **cAdvisor**, **Node Exporter**), detección de drift (**Evidently AI** aislado) y respaldos verificables.
+Esta guía te lleva paso a paso para instalar, arrancar y probar toda la plataforma MLOps en tu computadora o servidor Linux, incluso si es tu primera vez usando **Docker Compose**, **MLflow**, **DVC**, **Apache Airflow** o **Grafana**.
 
 ---
 
-## 1. Requisitos Previos
+## 1. ¿Qué vas a levantar?
 
-### Sistema Operativo y Hardware
+Al ejecutar un par de comandos, Docker creará una red privada (`mlops-net`) con todos los servicios conectados entre sí:
+- **Almacenamiento**: PostgreSQL (metadatos) y MinIO (archivos tipo S3).
+- **MLflow**: interfaz web para ver experimentos, métricas y modelos registrados.
+- **Apache Airflow**: orquestador que entrena modelos y mide *data drift* automáticamente.
+- **FastAPI Gateway + 3 Golden Runtimes**: una sola API HTTP (`:8000`) que enruta predicciones a motores aislados de `scikit-learn`, `XGBoost` y `ONNXRuntime`.
+- **Auditoría y Observabilidad**: `audit-collector` (guarda predicciones en Parquet), `pushgateway`, `prometheus`, `grafana`, `cadvisor` y `node-exporter`.
+- **JupyterLab** *(opcional)*: solo se enciende si lo pides explícitamente.
 
-| Componente | Recomendación Mínima | Notas |
-| --- | --- | --- |
-| **Sistema Operativo** | Linux (Ubuntu 22.04/24.04, Debian 12 o equivalente) | Recomendado para soporte nativo de Docker, cAdvisor y Node Exporter (`/` y `/proc` montados en solo lectura). |
-| **CPU** | 4–8 vCPU | `cpu_training_pool` limita entrenamiento concurrente a 2 slots. |
-| **Memoria RAM** | 16 GB RAM | Calibrado para ejecutar la Fase 5 completa (PostgreSQL, MinIO, MLflow, Apache Airflow 2.10, Gateway, 3 Golden Runtimes, Audit Collector, Pushgateway y observabilidad; Jupyter en perfil opcional `experimentation`). |
-| **Almacenamiento** | 100 GB SSD | Espacio para las 10 imágenes CPU, volúmenes persistentes (`pg_data`, `minio_data`, `prometheus_data`, `grafana_data`) y respaldos. |
+---
 
-### Herramientas Requeridas en el Host
+## 2. Requisitos previos
+
+### Hardware recomendado
+- **Sistema operativo**: Linux (Ubuntu 22.04/24.04, Debian 12 o equivalente).
+- **CPU**: 4–8 vCPU.
+- **RAM**: 16 GB recomendados para correr todo el stack a la vez.
+- **Disco**: ~100 GB SSD (para las imágenes Docker, volúmenes persistentes y respaldos).
+
+### Herramientas instaladas en tu máquina
+Comprueba que estos comandos respondan correctamente:
 
 ```bash
 docker --version
@@ -30,7 +38,7 @@ curl --version
 
 ---
 
-## 2. Clonado e Inicialización de Variables de Entorno
+## 3. Paso 1: Clonar el proyecto y crear `infra/.env`
 
 ```bash
 git clone https://github.com/cbastiasrz/mlops-opensource.git
@@ -38,97 +46,129 @@ cd mlops-opensource
 make env-init
 ```
 
-`make env-init` crea `infra/.env` desde `infra/.env.example` y genera automáticamente una clave Fernet válida de 32 bytes (`AIRFLOW_FERNET_KEY`).
+¿Qué hace `make env-init`?
+- Copia la plantilla `infra/.env.example` a `infra/.env` (que está ignorado por Git para no filtrar contraseñas).
+- Genera automáticamente una clave segura `AIRFLOW_FERNET_KEY` (necesaria para que Airflow cifre sus conexiones en PostgreSQL).
 
-> **Importante**: edita `infra/.env` antes del primer arranque para personalizar contraseñas (`POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, `MLFLOW_S3_SECRET_KEY`, `DVC_S3_SECRET_KEY`, `AUDIT_S3_SECRET_KEY`, `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_WEBSERVER_SECRET_KEY`, `GRAFANA_ADMIN_PASSWORD`, `JUPYTER_TOKEN`). Nunca commitees `infra/.env` en Git.
+> **Importante**: abre `infra/.env` antes del primer arranque y cambia las contraseñas de ejemplo (`change_me_*`) si vas a usar un servidor compartido. **Nunca subas `infra/.env` a Git.**
 
-### Variables Clave de `infra/.env`
+### Variables más útiles en `infra/.env`
 
-| Variable | Propósito |
-| --- | --- |
-| `MLOPS_IMAGE_TAG` | Tag inmutable para todas las imágenes locales (por defecto `0.5.0`, nunca `:latest`). |
-| `AIRFLOW_DB` / `MLFLOW_DB` | Bases de datos en PostgreSQL (`airflow_db`, `mlflow_db`). |
-| `MINIO_MLFLOW_BUCKET` / `MINIO_DVC_BUCKET` / `MINIO_AUDIT_BUCKET` | Buckets S3 en MinIO (`mlflow-artifacts`, `dvc-storage`, `inference-logs`), cada uno con usuario y política IAM de mínimos privilegios. |
-| `AIRFLOW_EXECUTION_BACKEND` | `docker` en desarrollo local (`DockerOperator` vía `docker-proxy`) o `kubernetes` en producción (`KubernetesPodOperator`). |
-| `WORKER_MAX_MODELS_IN_MEMORY` | Límite L1 de modelos en RAM/VRAM por runtime (por defecto `5`). |
-| `PUSHGATEWAY_URL` | Endpoint interno de Prometheus Pushgateway (`http://pushgateway:9091`). |
-| `DRIFT_MONITORING_CRON` | Expresión cron de `dag_drift_monitoring` (mantener entre comillas dobles: `"0 */6 * * *"`). |
+| Variable | Qué controla | Valor por defecto |
+| --- | --- | --- |
+| `MLOPS_IMAGE_TAG` | Versión exacta de las imágenes construidas localmente (nunca `:latest`). | `0.5.0` |
+| `GATEWAY_PORT` | Puerto local donde responde la API de predicciones. | `8000` |
+| `AIRFLOW_PORT` / `MLFLOW_PORT` / `GRAFANA_PORT` | Puertos locales de las interfaces web. | `8080` / `5000` / `3000` |
+| `WORKER_MAX_MODELS_IN_MEMORY` | Cuántos modelos mantiene en RAM cada runtime antes de liberar el menos usado (caché LRU). | `5` |
+| `AIRFLOW_EXECUTION_BACKEND` | `docker` para tu PC/Compose o `kubernetes` para un clúster K3s/K8s. | `docker` |
+| `DRIFT_MONITORING_CRON` | Cada cuánto corre el chequeo automático de drift (mantener entre comillas). | `"0 */6 * * *"` |
+| `ALERT_WEBHOOK_URL` | URL opcional (ej. Slack) para recibir avisos cuando se detecta drift. | *(vacío)* |
 
 ---
 
-## 3. Construcción y Despliegue del Stack
+## 4. Paso 2: Construir y levantar la plataforma
 
 ```bash
-# 1. Construir servicios base + perfil jobs (targets trainer y monitoring-evidently)
+# 1. Construye las imágenes del stack y los contenedores de entrenamiento/monitoreo
 make build
 
-# 2. Levantar la plataforma completa en segundo plano
+# 2. Inicia todos los servicios en segundo plano
 make up
 
-# 3. Verificar estado de todos los contenedores
+# 3. Revisa que todos estén "healthy" (puede tardar 30–60 s la primera vez)
 make ps
 ```
 
-*(Opcional)* Para levantar JupyterLab para experimentación interactiva:
+*(Opcional)* Si quieres usar notebooks interactivos en **JupyterLab**:
 
 ```bash
 docker compose --env-file infra/.env -f infra/docker-compose.yml --profile experimentation up -d jupyter
 ```
 
-### Servicios Publicados en `127.0.0.1`
+### ¿Dónde entro a ver cada interfaz web?
 
-| Servicio | URL Local | Credenciales |
+Por seguridad, todos los puertos se publican **solo en tu máquina local (`127.0.0.1`)**:
+
+| Herramienta | Dirección en tu navegador | Usuario / Clave (definidos en `infra/.env`) |
 | --- | --- | --- |
-| **Multi-Model FastAPI Gateway** | `http://127.0.0.1:8000` (`/docs`, `/health`, `/v1/models`) | Sin auth local |
-| **Apache Airflow UI / API** | `http://127.0.0.1:8080` | `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD` |
-| **MLflow Tracking & Registry** | `http://127.0.0.1:5000` | Sin auth local |
+| **API Gateway (Swagger UI)** | `http://127.0.0.1:8000/docs` | Sin login local |
+| **Apache Airflow** | `http://127.0.0.1:8080` | `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD` |
+| **MLflow** | `http://127.0.0.1:5000` | Sin login local |
 | **Grafana** | `http://127.0.0.1:3000` | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` |
-| **Prometheus** | `http://127.0.0.1:9090` | Sin auth local |
+| **Prometheus** | `http://127.0.0.1:9090` | Sin login local |
 | **MinIO Console** | `http://127.0.0.1:9001` | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` |
-| **JupyterLab** *(perfil `experimentation`)* | `http://127.0.0.1:8888` | `JUPYTER_TOKEN` |
+| **JupyterLab** *(si lo activaste)* | `http://127.0.0.1:8888` | `JUPYTER_TOKEN` |
 
-*(Los servicios `runtime-sklearn`, `runtime-gbdt`, `runtime-onnx`, `audit-collector`, `pushgateway` y `docker-proxy` son estrictamente internos en `mlops-net`.)*
+*(Los servicios `runtime-sklearn`, `runtime-gbdt`, `runtime-onnx`, `audit-collector`, `pushgateway` y `docker-proxy` son internos: solo hablan entre sí dentro de `mlops-net`.)*
 
 ---
 
-## 4. Primer Flujo Operativo Completo
+## 5. Paso 3: Tu primer flujo completo (entrenar, predecir y monitorear)
+
+Ejecuta estos comandos en orden para ver toda la plataforma trabajando en conjunto:
 
 ```bash
-# 1. Sincronizar dataset versionado con DVC hacia MinIO (dvc-storage)
+# 1. Sube el dataset versionado con DVC al bucket dvc-storage de MinIO
 make dvc-push
 
-# 2. Entrenar y promover los 4 modelos piloto vía Apache Airflow
+# 2. Entrena los 4 modelos piloto vía Apache Airflow y promueve los campeones en MLflow
 make airflow-train
+```
 
-# 3. Verificar salud del Gateway y catálogo activo
+Abre Airflow en `http://127.0.0.1:8080` y espera a que el DAG `dag_model_training` termine en verde (verás 4 tareas: `breast-cancer-classifier`, `breast-cancer-logreg`, `breast-cancer-xgb` y `breast-cancer-mlp-onnx`).
+
+Cuando termine, verifica el Gateway y lista los modelos activos:
+
+```bash
 make serving-health
 curl -fsS http://127.0.0.1:8000/v1/models
+```
 
-# 4. Disparar monitoreo de drift multi-modelo (Evidently -> MLflow + Pushgateway)
+Ahora prueba una **predicción real** (o hazlo visualmente desde `http://127.0.0.1:8000/docs`):
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/v1/models/breast-cancer-classifier/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "features": {
+      "mean radius": 17.99, "mean texture": 10.38, "mean perimeter": 122.8,
+      "mean area": 1001.0, "mean smoothness": 0.1184, "mean compactness": 0.2776,
+      "mean concavity": 0.3001, "mean concave points": 0.1471, "mean symmetry": 0.2419,
+      "mean fractal dimension": 0.07871, "radius error": 1.095, "texture error": 0.9053,
+      "perimeter error": 8.589, "area error": 153.4, "smoothness error": 0.006399,
+      "compactness error": 0.04904, "concavity error": 0.05373, "concave points error": 0.01587,
+      "symmetry error": 0.03003, "fractal dimension error": 0.006193, "worst radius": 25.38,
+      "worst texture": 17.33, "worst perimeter": 184.6, "worst area": 2019.0,
+      "worst smoothness": 0.1622, "worst compactness": 0.6656, "worst concavity": 0.7119,
+      "worst concave points": 0.2654, "worst symmetry": 0.4601, "worst fractal dimension": 0.1189
+    }
+  }'
+```
+
+Por último, prueba el monitoreo de drift y un respaldo verificado:
+
+```bash
+# Ejecuta Evidently AI sobre las predicciones registradas en MinIO
 make airflow-drift
 
-# 5. Ejecutar respaldo y simulacro no destructivo de restauración
+# Crea un respaldo completo y comprueba que se puede restaurar sin tocar producción
 make backup
 make restore-drill
 ```
 
-### Verificación End-to-End Automatizada
+---
+
+## 6. Verificación automática de punta a punta
+
+Si quieres que un solo script pruebe toda la plataforma automáticamente (build, entrenamiento de los 4 modelos, predicción en paralelo, caché LRU, auditoría Parquet, drift, Prometheus/Grafana, backup/restore y reinicio con persistencia):
 
 ```bash
 make verify-phase5
 ```
 
-El script `infra/scripts/verify-phase5.sh` valida en vivo:
-1. Build y salud de los 18 servicios/jobs de la plataforma.
-2. Ejecución completa de `dag_model_training` en Apache Airflow para los 4 modelos piloto (`breast-cancer-classifier`, `breast-cancer-logreg`, `breast-cancer-xgb`, `breast-cancer-mlp-onnx`).
-3. Inferencia individual, batch, fan-out paralelo `POST /v1/predict/multi` (`< 30 s`), errores `404`/`422` y evicción LRU en vivo en `runtime-sklearn` (`mlops_worker_cache_evictions_total >= 1`).
-4. Flush de `audit-collector` hacia Parquet particionado en MinIO (`inference-logs`) y auditoría de cero credenciales S3/DB en `gateway` y `runtime-*`.
-5. Ejecución de `dag_drift_monitoring` en Airflow (Dynamic Task Mapping) sobre tráfico con drift → métricas en Prometheus vía Pushgateway + dashboard en Grafana.
-6. `backup.sh` + `restore.sh --verify-drill` (sobre `mlflow_db`, `airflow_db` y los 3 buckets MinIO) y persistencia tras `docker compose down && up -d`.
+*(Nota: los atajos `make verify-phase2`, `verify-phase3` y `verify-phase4` se mantienen por compatibilidad y delegan automáticamente a `verify-phase5`.)*
 
----
-
-## 5. Pruebas Locales y Troubleshooting
+Para correr solo las pruebas rápidas de código (sin levantar Docker):
 
 ```bash
 make lint
@@ -136,6 +176,18 @@ make test-unit
 make test-integration
 ```
 
-- **Si `airflow-init` falla por `AIRFLOW_FERNET_KEY`**: asegúrate de tener una clave URL-safe base64 de 32 bytes generada con `python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'`.
-- **Si actualizaste desde Fase 4 conservando `pg_data`**: `airflow-init` crea `airflow_db` automáticamente sin tocar `mlflow_db` ni borrar volúmenes.
-- **Si necesitas inspeccionar logs de un servicio**: `docker compose --env-file infra/.env -f infra/docker-compose.yml logs -f <servicio>`.
+---
+
+## 7. Problemas frecuentes (Troubleshooting)
+
+- **`airflow-init` falla por `AIRFLOW_FERNET_KEY`**: revisa `infra/.env`. Si aún dice `REPLACE_WITH_VALID_FERNET_KEY_VIA_MAKE_ENV_INIT`, genera una clave válida con:
+  ```bash
+  python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'
+  ```
+  y pégala en `AIRFLOW_FERNET_KEY`.
+- **La primera predicción tarda unos segundos y las siguientes son instantáneas**: es normal. En la primera llamada (*cold start*), el runtime descarga el modelo desde MLflow a su caché local; las llamadas posteriores usan el modelo ya cargado en memoria.
+- **Un servicio no arranca o aparece `unhealthy`**: inspecciona sus logs en vivo:
+  ```bash
+  docker compose --env-file infra/.env -f infra/docker-compose.yml logs -f <nombre-del-servicio>
+  ```
+- **Quiero apagar todo sin perder datos**: usa `make down` (conserva PostgreSQL, MinIO, Prometheus y Grafana). **Evita** `docker compose down -v`, porque `-v` borra los volúmenes con tus datos.

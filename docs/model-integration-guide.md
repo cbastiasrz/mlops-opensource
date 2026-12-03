@@ -1,69 +1,66 @@
-# Guía de Integración y Despliegue de Nuevos Modelos (Multi-Modelo + Apache Airflow)
+# Guía para Integrar y Servir Nuevos Modelos
 
-Esta guía describe cómo incorporar nuevos modelos a la plataforma MLOps **100% open source** aprovechando el catálogo declarativo (`models/catalog.yaml`), los **Golden Runtimes** aislados (`runtime-ml-sklearn`, `runtime-ml-gbdt`, `runtime-dl-onnx`, `runtime-dl-torch-gpu`), el **FastAPI Gateway** multi-modelo y **Apache Airflow 2.10.5**.
+Esta guía explica cómo funciona el flujo multi-modelo de la plataforma y cómo sumar un modelo nuevo (propio o entrenado en otro repositorio) sin romper el aislamiento ni mezclar dependencias.
 
 ---
 
-## 1. Arquitectura de Integración
+## 1. ¿Cómo funciona la plataforma por dentro?
+
+En lugar de meter todas las librerías de Machine Learning en un solo contenedor gigante, la plataforma separa tres piezas:
+
+1. **`models/catalog.yaml` (el catálogo)**: un único archivo YAML donde declaras qué modelos existen, qué columnas esperan, qué motor los ejecuta y sus umbrales de drift.
+2. **FastAPI Gateway (`:8000`)**: es la puerta de entrada. No tiene librerías de ML ni claves de S3; solo valida que el JSON de entrada esté bien formado y reenvía la consulta al motor correspondiente.
+3. **Golden Runtimes (`:8001` internos)**: contenedores especializados por tecnología (`runtime-ml-sklearn`, `runtime-ml-gbdt`, `runtime-dl-onnx` y plantilla `runtime-dl-torch-gpu`). Cada runtime descarga sus modelos bajo demanda desde MLflow usando una **caché LRU de 2 niveles** (RAM + disco local) y guarda las predicciones en segundo plano enviándolas al **Audit Collector** (Parquet en MinIO).
 
 ```mermaid
 flowchart LR
     CAT["models/catalog.yaml"] -.-> GW["FastAPI Gateway (:8000)"]
-    CAT -.-> AF["Apache Airflow 2.10.5"]
-    CAT -.-> RT["Golden Runtimes (:8001, LRU + Singleflight)"]
+    CAT -.-> AF["Apache Airflow"]
+    CAT -.-> RT["Golden Runtimes (:8001)"]
 
-    AF -->|"DockerOperator / K8sPodOperator"| TR["Target trainer (DVC + MLflow Registry)"]
-    TR -->|"models:/modelo@champion"| MLF["MLflow (--serve-artifacts)"]
-    GW -->|"HTTP async / /v1/predict/multi"| RT
-    RT -->|"Download L2 + Native Load"| MLF
-    RT -->|"Async HTTP batch"| COL["Audit Collector (:8090)"]
-    COL -->|"Parquet model_name/dt (features_json)"| MINIO[("MinIO (inference-logs)")]
-    AF -->|"Dynamic Task Mapping .expand()"| EV["monitoring-evidently"]
-    EV -->|"Push grouping_key"| PGW["Pushgateway (:9091)"]
-    PGW --> PROM["Prometheus"] --> GRAF["Grafana ($runtime_group / $model_name)"]
+    AF -->|"Entrena en contenedor aislado"| TR["Target trainer (DVC + MLflow)"]
+    TR -->|"Registra alias @champion"| MLF["MLflow (--serve-artifacts)"]
+    GW -->|"HTTP async"| RT
+    RT -->|"Descarga modelo (sin claves S3)"| MLF
+    RT -->|"Auditoría async"| COL["Audit Collector (:8090)"]
+    COL -->|"Parquet particionado"| MINIO[("MinIO (inference-logs)")]
+    AF -->|"Drift por modelo"| EV["monitoring-evidently"]
+    EV --> PGW["Pushgateway"] --> PROM["Prometheus"] --> GRAF["Grafana"]
 ```
 
-### Reglas Obligatorias (`AGENTS.md`)
-
-1. **Aislamiento estricto de credenciales**: `gateway` y `runtime-*` nunca reciben `AWS_*`, `MINIO_*`, `MLFLOW_S3_*`, `DVC_S3_*`, `AUDIT_S3_*` ni `POSTGRES_*`.
-2. **Sin dependencias ML en Gateway ni Airflow**: toda dependencia de ML/DL vive exclusivamente en su Golden Runtime (`docker/runtimes/`).
-3. **100% Licencias OSI y tags inmutables**: prohibido `:latest` y prohibido introducir software *source-available* (cero Redis).
-4. **Esquema Parquet estable**: los eventos de auditoría siempre usan `features_json` para evitar conflictos de esquema PyArrow entre modelos con columnas distintas.
+### Alcance actual (léelo antes de integrar)
+- **Tipo de modelos soportado hoy**: clasificación tabular con features numéricas (`schema_type: tabular_numeric`, al menos 2 clases en `class_labels`). Regresión, texto, imágenes o columnas categóricas requieren extender `src/common/preprocessing.py` y `src/common/catalog.py`.
+- **Recarga del catálogo**: `models/catalog.yaml` se empaqueta dentro de las imágenes Docker, por lo que al añadir un modelo nuevo debes ejecutar `make build && make up`.
+- **Inferencia batch**: el DAG `airflow/dags/dag_batch_inference.py` es actualmente una plantilla de punto de partida (solo imprime variables); si necesitas inferencia batch real sobre Parquet en S3, usa una imagen con `pyarrow` y `boto3`.
 
 ---
 
-## 2. Cómo Agregar un Nuevo Modelo a un Runtime Existente (3 pasos)
+## 2. Cómo agregar un modelo usando un Runtime existente (3 pasos)
 
-Si tu nuevo modelo usa `scikit-learn`, `XGBoost`, `ONNXRuntime` o `PyTorch`:
+Si tu modelo usa **scikit-learn**, **XGBoost** u **ONNXRuntime**, no necesitas crear un nuevo Dockerfile.
 
-### Paso 1 — Crear el módulo entrenador CLI en `src/models/`
+### Paso 1: Crear el script entrenador en `src/models/`
 
-Sigue el patrón de `src/models/train_logreg.py`, `src/models/train_xgb.py` o `src/models/train_onnx.py`:
-- Aceptar `--pull-dvc`, `--prepare-data`, `--promote`, `--registered-model-name`.
-- Usar `src.models.training_utils.ensure_training_splits` (que aísla `DVC_S3_*` al subproceso `dvc pull`).
-- Registrar el modelo en MLflow Model Registry con firma (`infer_signature`) y trazabilidad (`data_dvc_md5`, `data_sha256`, `git_commit`).
-- Invocar `src.models.evaluate.evaluate_and_promote(...)` para asignar los alias `staging` y `champion`.
+Toma como referencia [`src/models/train_logreg.py`](../src/models/train_logreg.py), [`src/models/train_xgb.py`](../src/models/train_xgb.py) o [`src/models/train_onnx.py`](../src/models/train_onnx.py). Tu script debe:
+1. Aceptar los flags estándar que usa Airflow: `--pull-dvc`, `--prepare-data`, `--promote` y `--registered-model-name`.
+2. Descargar y preparar datos con `src.models.training_utils.ensure_training_splits` (si usas un dataset nuevo en `data/raw/`, recuerda versionarlo con DVC y copiar su puntero `.dvc` en el Dockerfile del `trainer` y en `monitoring-evidently.Dockerfile`).
+3. Registrar el modelo en MLflow con firma (`infer_signature`) y trazabilidad (`data_dvc_md5`, `data_sha256`, `git_commit`).
+4. Llamar a `src.models.evaluate.evaluate_and_promote(...)` para evaluar umbrales de calidad y mover el alias `@champion` solo si el nuevo modelo mejora al vigente.
 
-### Paso 2 — Declarar el modelo en `models/catalog.yaml`
+### Paso 2: Registrar el modelo en `models/catalog.yaml`
 
-Añade una entrada bajo `models:` en `models/catalog.yaml`:
+Añade una entrada bajo `models:`. No hace falta repetir todos los valores comunes porque **`load_catalog()` hereda automáticamente el bloque `defaults`** (incluyendo overrides parciales dentro de `drift_thresholds`):
 
 ```yaml
   - model_name: fraud-detector-xgb
-    model_alias: champion
     runtime_group: runtime-ml-gbdt
     runtime_url: http://runtime-gbdt:8001
     loader_type: xgboost
     train_image: mlops-runtime-gbdt-trainer:0.5.0
     serve_image: mlops-runtime-gbdt-worker:0.5.0
     train_module: src.models.train_fraud_xgb
-    training_pool: cpu_training_pool
-    schema_type: tabular_numeric
-    timeout_seconds: 15.0
-    max_batch_size: 1000
-    enabled: true
     owner: risk-team
-    description: "Clasificador XGBoost de detección de fraude."
+    description: "Clasificador XGBoost para detección de fraude."
     class_labels:
       0: legit
       1: fraud
@@ -74,19 +71,16 @@ Añade una entrada bajo `models:` en `models/catalog.yaml`:
       - amount
       - tx_velocity_1h
     drift_thresholds:
-      stattest_threshold: 0.05
-      drift_share_threshold: 0.30
       key_feature_drift_count_threshold: 1
-      min_current_rows: 20
 ```
 
-Con esto automáticamente:
-- **Gateway** expone `POST /v1/models/fraud-detector-xgb/predict`, `/predict/batch`, `/reload` y lo habilita en `POST /v1/predict/multi`.
-- **Apache Airflow** añade su tarea en `dag_model_training` y lo incluye en el Dynamic Task Mapping de `dag_drift_monitoring`.
-- **Audit Collector** crea la partición `s3://inference-logs/model_name=fraud-detector-xgb/dt=YYYY-MM-DD/*.parquet`.
-- **Prometheus y Grafana** lo muestran automáticamente en los selectores `$runtime_group` y `$model_name`.
+Con solo declarar ese bloque en `models/catalog.yaml`, automáticamente obtienes:
+- Endpoints en el Gateway (`/v1/models/fraud-detector-xgb/predict`, `/predict/batch`, `/reload` y soporte en `/v1/predict/multi`).
+- Tarea de entrenamiento en `dag_model_training` y chequeo automático de drift en `dag_drift_monitoring` dentro de Airflow.
+- Partición propia en MinIO (`s3://inference-logs/model_name=fraud-detector-xgb/dt=YYYY-MM-DD/*.parquet`).
+- Filtros automáticos en Grafana (`$runtime_group` y `$model_name`).
 
-### Paso 3 — Reconstruir, probar y entrenar
+### Paso 3: Validar, reconstruir y entrenar
 
 ```bash
 make lint && make test-unit && make test-integration
@@ -96,35 +90,70 @@ make airflow-train
 
 ---
 
-## 3. Cómo Incorporar un Nuevo Golden Runtime (o Modelo desde Repo Externo)
+## 3. Cómo usar la API del Gateway (ejemplos prácticos)
 
-Si un modelo requiere un framework o versión de Python distinta (p. ej. `lightgbm`, `catboost` o `transformers`):
+### Listar modelos disponibles
+```bash
+curl -fsS http://127.0.0.1:8000/v1/models
+```
 
-1. **Dockerfile multi-stage non-root** en `docker/runtimes/runtime-<familia>.Dockerfile` con targets `worker` (serving liviano en `:8001`) y `trainer` (entrenamiento + DVC).
-2. **Adaptador de carga perezoso** en `src/runtime/loaders.py` que cargue desde el directorio L2 en disco (descargado por `mlflow.artifacts.download_artifacts(...)`).
-3. **Servicio en Compose y K8s**: declarar el servicio en `infra/docker-compose.yml` (interno en `mlops-net`, sin puertos publicados al host ni credenciales S3/DB) y añadir su manifiesto en `infra/k8s/multimodel/` + scrape en `infra/prometheus/prometheus.yml`.
-4. **CI/CD**: agregar ambos targets (`worker` y `trainer`) a la matriz de `.github/workflows/ci-cd.yml` para publicación con tags inmutables en GHCR.
-5. **Modelos entrenados en repositorios externos**: pueden registrar sus artefactos directamente vía HTTP contra `MLFLOW_TRACKING_URI` (`--serve-artifacts`, sin credenciales MinIO) asignando el alias `@champion` y registrándose en `models/catalog.yaml` apuntando al runtime compatible.
+### Predicción individual (`POST /v1/models/{model_name}/predict`)
+Acepta nombres de columnas exactos o en `snake_case` (por ejemplo `"mean radius"` o `"mean_radius"`):
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/v1/models/breast-cancer-xgb/predict \
+  -H "Content-Type: application/json" \
+  -d '{"features": {"mean_radius": 13.54, "...": 0.0}}'
+```
 
----
+### Predicción en paralelo sobre varios modelos (`POST /v1/predict/multi`)
+Útil para comparar modelos o ejecutar un ensamble en una sola llamada HTTP (devuelve `200` si todos responden, `207 Multi-Status` si alguno falla y el resto acierta):
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/v1/predict/multi \
+  -H "Content-Type: application/json" \
+  -d '{
+    "models": ["breast-cancer-classifier", "breast-cancer-xgb", "breast-cancer-mlp-onnx"],
+    "features": {"mean radius": 13.54, "...": 0.0}
+  }'
+```
 
-## 4. Contratos HTTP del FastAPI Gateway
+### Forzar recarga del alias `@champion` (`POST /v1/models/{model_name}/reload`)
+Los runtimes refrescan el alias automáticamente cada 30 s (`ALIAS_REFRESH_TTL_SECONDS`), pero puedes forzar una recarga inmediata tras promover un modelo:
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/v1/models/breast-cancer-xgb/reload
+```
 
-| Endpoint | Uso | Códigos esperados |
+### Tabla resumen de endpoints
+
+| Endpoint | Uso | Respuestas HTTP típicas |
 | --- | --- | --- |
-| `GET /v1/models` | Lista modelos habilitados del catálogo | `200` |
-| `POST /v1/models/{model_name}/predict` | Inferencia individual (acepta nombres canónicos o `snake_case`) | `200`, `404`, `422`, `503`, `504` |
-| `POST /v1/models/{model_name}/predict/batch` | Inferencia por lotes (`<= max_batch_size`) | `200`, `404`, `422`, `503`, `504` |
-| `POST /v1/predict/multi` | Fan-out paralelo multi-modelo (`{"models": [...], "features": {...}}` o `{"requests": [...]}`) | `200` (todos ok), `207` (éxito parcial), `404`/`422`/`503`/`504` |
-| `POST /v1/models/{model_name}/reload` | Invalida/recarga el alias `@champion` en el runtime propietario | `200`, `404`, `503` |
-| `GET /health` / `GET /health/live` / `GET /metrics` | Salud agregada, liveness y métricas Prometheus | `200` / `503` |
+| `GET /v1/models` | Lista modelos habilitados | `200` |
+| `POST /v1/models/{model_name}/predict` | Predicción individual | `200`, `404`, `422`, `503`, `504` |
+| `POST /v1/models/{model_name}/predict/batch` | Predicción por lote (`<= max_batch_size`) | `200`, `404`, `422`, `503`, `504` |
+| `POST /v1/predict/multi` | Fan-out paralelo multi-modelo | `200`, `207`, `404`, `422`, `503`, `504` |
+| `POST /v1/models/{model_name}/reload` | Recarga inmediata del alias `@champion` | `200`, `404`, `503` |
+| `GET /health` / `/health/live` / `/metrics` | Salud de runtimes, liveness y métricas Prometheus | `200` / `503` |
 
 ---
 
-## 5. Checklist de Incorporación de Nuevo Modelo
+## 4. Integrar modelos desde un repositorio externo o añadir un nuevo Runtime
 
-- [ ] Dependencias fijadas con `==`, imágenes base fijadas (cero `:latest`) y contenedores non-root.
-- [ ] Entrada validada en `models/catalog.yaml` (`test_phase5_catalog.py` en verde).
-- [ ] Cero credenciales S3/DB en `gateway` y `runtime-*`.
-- [ ] Entrenamiento reproducible con trazabilidad DVC y promoción vía compuerta de calidad (`evaluate_and_promote`).
-- [ ] Monitoreo de drift activo vía `dag_drift_monitoring` → MLflow + Pushgateway → alerta `SignificantDataDriftDetected`.
+### Caso A: El modelo ya se entrena en otro repositorio
+Si tu framework ya es compatible con uno de los runtimes (`sklearn`, `xgboost`, `onnxruntime`):
+1. Desde tu repositorio externo, apunta `MLFLOW_TRACKING_URI` al servidor de MLflow (no necesitas credenciales de MinIO gracias a `--serve-artifacts`).
+2. Registra el modelo en MLflow Model Registry y asígnale el alias `@champion`.
+3. Agrégalo a `models/catalog.yaml` y reinicia Gateway y Runtime (`make build && make up`).
+
+### Caso B: Necesitas un framework nuevo (ej. LightGBM, CatBoost o Hugging Face)
+1. Crea un Dockerfile *multi-stage* *non-root* en `docker/runtimes/runtime-<familia>.Dockerfile` separando target `worker` (inferencia liviana en `:8001`) y target `trainer` (entrenamiento + DVC), con todas las dependencias fijadas con `==`.
+2. Añade su adaptador de carga perezoso en [`src/runtime/loaders.py`](../src/runtime/loaders.py).
+3. Declara el nuevo servicio en `infra/docker-compose.yml` (interno en `mlops-net`, sin `ports:`, sin credenciales S3/DB), añade su *scrape* en `infra/prometheus/prometheus.yml`, su manifiesto en `infra/k8s/multimodel/` y agrégalo a la matriz de `.github/workflows/ci-cd.yml`.
+
+---
+
+## 5. Checklist antes de pasar a producción
+
+- [ ] Todas las dependencias fijadas con `==` y cero etiquetas `:latest`.
+- [ ] Entrada validada en `models/catalog.yaml` (`make test-unit` en verde).
+- [ ] Cero credenciales S3/DB en `gateway` ni en ningún `runtime-*`.
+- [ ] Entrenamiento reproducible con trazabilidad DVC y promoción mediante `evaluate_and_promote`.
+- [ ] Monitoreo de drift verificado con `make airflow-drift` y visible en Grafana.
