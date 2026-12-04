@@ -7,8 +7,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from src.common.catalog import MODEL_NAME_PATTERN
-
+MODEL_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{1,63}$"
 _AUDIT_MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 
 DEFAULT_MULTI_PREDICT_TIMEOUT_SECONDS = 25.0

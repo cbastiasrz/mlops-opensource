@@ -284,6 +284,11 @@ models:
             self.assertEqual(entry.drift_thresholds.key_feature_drift_count_threshold, 2)
             self.assertEqual(entry.drift_thresholds.min_current_rows, 10)
 
+    def test_contracts_module_stays_decoupled_from_catalog_for_audit_collector(self) -> None:
+        contracts_text = (REPO_ROOT / "src" / "common" / "contracts.py").read_text(encoding="utf-8")
+        self.assertNotIn("src.common.catalog", contracts_text)
+        self.assertNotIn("import yaml", contracts_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,12 +7,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from src.common.contracts import MODEL_NAME_PATTERN
+
 DEFAULT_CATALOG_PATH = Path("models/catalog.yaml")
 MAX_MODEL_TIMEOUT_SECONDS = 60.0
 DEFAULT_MODEL_TIMEOUT_SECONDS = 15.0
 MAX_BATCH_SIZE_LIMIT = 5000
 
-MODEL_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{1,63}$"
 _MODEL_NAME_RE = re.compile(MODEL_NAME_PATTERN)
 _ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _PINNED_IMAGE_RE = re.compile(r"^[^:\s]+(:[^:/\s]+|@sha256:[0-9a-f]{64})$")
